@@ -103,7 +103,7 @@ public class OlafStorageClickHouse implements OlafStorage {
 					") ENGINE = ReplacingMergeTree() " +
 					"ORDER BY resource_id");
 
-			LOG.info("ClickHouse schema initialized at " + jdbcUrl);
+			LOG.info("ClickHouse schema initialized at " + redactJdbcUrl(jdbcUrl));
 		} catch (SQLException e) {
 			LOG.log(Level.SEVERE, "Failed to initialize ClickHouse schema", e);
 			throw new RuntimeException("ClickHouse init failed: " + e.getMessage(), e);
@@ -466,5 +466,11 @@ public class OlafStorageClickHouse implements OlafStorage {
 		} catch (SQLException e) {
 			LOG.log(Level.SEVERE, "Failed to clear tables", e);
 		}
+	}
+	/** Drops the query string (user, password and other options) before logging a JDBC URL. */
+	static String redactJdbcUrl(String url) {
+		if (url == null) return null;
+		int q = url.indexOf('?');
+		return q < 0 ? url : url.substring(0, q) + "?<redacted>";
 	}
 }
