@@ -53,6 +53,7 @@ import java.util.logging.Logger;
  * <ul>
  *   <li>{@code panako.monitor.request} / {@code panako.monitor.response}</li>
  *   <li>{@code panako.monitor.refine.request} / {@code panako.monitor.refine.response} (refine mode)</li>
+ *   <li>{@code panako.monitor.priority.request} (opt-in via {@code PANAKO_PRIORITY_ENABLED=true}, Stage-1 monitor workers only; polled before the regular queue)</li>
  *   <li>{@code panako-store-requests} / {@code panako-store-results}</li>
  * </ul>
  */
@@ -65,6 +66,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 	public static final String MODE_BOTH = PanakoKafkaWorker.MODE_BOTH;
 
 	private static final String DEFAULT_GROUP = "panako-workers";
+	private static final String DEFAULT_PRIORITY_REQUEST_STREAM = "panako.monitor.priority.request";
 	private static final String REFINE_GROUP = "panako-worker-refine";
 	private static final String REFINE_REQUEST_STREAM = "panako.monitor.refine.request";
 	private static final String REFINE_RESPONSE_STREAM = "panako.monitor.refine.response";
@@ -88,6 +90,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final String patchResultStream;
 
 	private final List<String> subscribedStreams;
+	/** Urgent Stage-1 stream; empty string when this worker does not handle priority. */
+	private final String priorityRequestStream;
 
 	private final JedisPool pool;
 	private final long claimIdleMs;
@@ -147,6 +151,14 @@ public class PanakoRedisStreamWorker implements Runnable {
 		}
 		this.subscribedStreams = streams;
 
+		// Opt-in per container; only Stage-1 workers that handle monitor may touch the priority stream.
+		boolean priorityEnabled = Boolean.parseBoolean(getEnvOrDefault("PANAKO_PRIORITY_ENABLED", "false"))
+				&& this.workerMode.equals(MODE_STAGE1)
+				&& (mode.equals("ALL") || mode.equals("MONITOR"));
+		this.priorityRequestStream = priorityEnabled
+				? getEnvOrDefault("PANAKO_PRIORITY_REQUEST_STREAM", DEFAULT_PRIORITY_REQUEST_STREAM)
+				: "";
+
 		String host = getEnvOrDefault("REDIS_HOST", "127.0.0.1");
 		int port = Integer.parseInt(getEnvOrDefault("REDIS_PORT", "6379"));
 		String password = getEnvOrDefault("REDIS_PASSWORD", "");
@@ -194,8 +206,22 @@ public class PanakoRedisStreamWorker implements Runnable {
 				}
 			}
 		}
+		if (!priorityRequestStream.isEmpty()) {
+			try (Jedis jedis = pool.getResource()) {
+				try {
+					jedis.xgroupCreate(priorityRequestStream, groupId, new StreamEntryID(0, 0), true);
+					LOG.info("Created Redis consumer group '" + groupId + "' on priority stream '" + priorityRequestStream + "'");
+				} catch (Exception e) {
+					if (e.getMessage() != null && e.getMessage().contains("BUSYGROUP")) {
+						LOG.fine("Consumer group '" + groupId + "' already exists on '" + priorityRequestStream + "'");
+					} else {
+						LOG.log(Level.WARNING, "Failed to create consumer group on '" + priorityRequestStream + "'", e);
+					}
+				}
+			}
+		}
 		this.dispatcher = new RedisTaskDispatcher(pool, groupId, consumerName,
-				subscribedStreams, claimIdleMs, blockMs);
+				subscribedStreams, priorityRequestStream, claimIdleMs, blockMs);
 	}
 
 	public void stop() {
@@ -256,7 +282,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 		try {
 			if (stream.equals(storeRequestStream)) {
 				handleStoreRequest(key, body);
-			} else if (stream.equals(monitorRequestStream)) {
+			} else if (stream.equals(monitorRequestStream)
+					|| (!priorityRequestStream.isEmpty() && stream.equals(priorityRequestStream))) {
 				handleMonitorRequest(key, body);
 			} else if (stream.equals(patchRequestStream)) {
 				handlePatchRequest(key, body);

@@ -40,6 +40,8 @@ final class RedisTaskDispatcher {
     private final String group;
     private final String consumer;
     private final List<String> streams;
+    private final String priorityStream;
+    private long lastPriorityErrorLogMs;
     private final long claimIdleMs;
     private final long blockMs;
     private final Map<String, StreamEntryID> cursors = new HashMap<>();
@@ -48,6 +50,16 @@ final class RedisTaskDispatcher {
 
     RedisTaskDispatcher(JedisPool pool, String group, String consumer,
                         List<String> streams, long claimIdleMs, long blockMs) {
+        this(pool, group, consumer, streams, null, claimIdleMs, blockMs);
+    }
+
+    /**
+     * @param priorityStream optional stream polled first on every call, without BLOCK
+     *                       (stale entries via XAUTOCLAIM, then fresh). {@code null} or empty
+     *                       disables it; the stream is then never touched.
+     */
+    RedisTaskDispatcher(JedisPool pool, String group, String consumer,
+                        List<String> streams, String priorityStream, long claimIdleMs, long blockMs) {
         if (claimIdleMs <= 0 || blockMs <= 0 || streams.isEmpty()) {
             throw new IllegalArgumentException("Positive idle/block times and at least one stream are required");
         }
@@ -55,28 +67,42 @@ final class RedisTaskDispatcher {
         this.group = group;
         this.consumer = consumer;
         this.streams = List.copyOf(streams);
+        this.priorityStream = priorityStream == null || priorityStream.isEmpty() ? null : priorityStream;
         this.claimIdleMs = claimIdleMs;
         this.blockMs = blockMs;
     }
 
     /** Do not prefetch: waiting tasks would age in the PEL without a heartbeat. */
     synchronized boolean processNext(Handler handler) {
-        String stream = streams.get(streamIndex++ % streams.size());
-        streamIndex %= streams.size();
-        boolean reclaimFirst = reclaimFirstByStream.getOrDefault(stream, true);
-        reclaimFirstByStream.put(stream, !reclaimFirst);
         try (Jedis jedis = pool.getResource()) {
-            StreamEntry entry = reclaimFirst ? reclaim(jedis, stream) : null;
-            if (entry == null) {
-                List<Map.Entry<String, List<StreamEntry>>> response = jedis.xreadGroup(
-                        group, consumer, XReadGroupParams.xReadGroupParams().count(1).block((int) blockMs),
-                        Map.of(stream, StreamEntryID.XREADGROUP_UNDELIVERED_ENTRY));
-                if (response != null && !response.isEmpty() && !response.get(0).getValue().isEmpty()) {
-                    entry = response.get(0).getValue().get(0);
+            String picked = null;
+            StreamEntry entry = null;
+            if (priorityStream != null) {
+                // Priority never blocks: BLOCK stays on the regular queue only.
+                // A broken priority stream (NOGROUP, ACL denial) must not stall the regular queue.
+                try {
+                    entry = fetch(jedis, priorityStream, 0);
+                } catch (RuntimeException e) {
+                    if (e.getMessage() != null && e.getMessage().contains("NOGROUP")) {
+                        recreatePriorityGroup(jedis);
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastPriorityErrorLogMs >= 60_000L) {
+                        lastPriorityErrorLogMs = now;
+                        LOG.log(Level.WARNING, "Priority stream " + priorityStream
+                                + " unavailable; continuing with regular queue", e);
+                    }
+                    entry = null;
                 }
+                if (entry != null) picked = priorityStream;
             }
-            if (entry == null && !reclaimFirst) entry = reclaim(jedis, stream);
+            if (entry == null) {
+                picked = streams.get(streamIndex++ % streams.size());
+                streamIndex %= streams.size();
+                entry = fetch(jedis, picked, blockMs);
+            }
             if (entry == null) return false;
+            final String stream = picked;
 
             final StreamEntry active = entry;
             // Refresh immediately before starting and keep the lease alive even
@@ -118,6 +144,35 @@ final class RedisTaskDispatcher {
             }
             return true;
         }
+    }
+
+    private void recreatePriorityGroup(Jedis jedis) {
+        try {
+            jedis.xgroupCreate(priorityStream, group, new StreamEntryID(0, 0), true);
+            LOG.info("Recreated Redis consumer group '" + group + "' on priority stream '" + priorityStream + "'");
+        } catch (RuntimeException e) {
+            if (e.getMessage() == null || !e.getMessage().contains("BUSYGROUP")) {
+                LOG.log(Level.FINE, "Could not recreate priority consumer group", e);
+            }
+        }
+    }
+
+    /** One reclaim/read attempt on a stream; reclaim and fresh reads alternate in priority per stream. */
+    private StreamEntry fetch(Jedis jedis, String stream, long block) {
+        boolean reclaimFirst = reclaimFirstByStream.getOrDefault(stream, true);
+        reclaimFirstByStream.put(stream, !reclaimFirst);
+        StreamEntry entry = reclaimFirst ? reclaim(jedis, stream) : null;
+        if (entry == null) {
+            XReadGroupParams params = XReadGroupParams.xReadGroupParams().count(1);
+            if (block > 0) params.block((int) block);
+            List<Map.Entry<String, List<StreamEntry>>> response = jedis.xreadGroup(
+                    group, consumer, params, Map.of(stream, StreamEntryID.XREADGROUP_UNDELIVERED_ENTRY));
+            if (response != null && !response.isEmpty() && !response.get(0).getValue().isEmpty()) {
+                entry = response.get(0).getValue().get(0);
+            }
+        }
+        if (entry == null && !reclaimFirst) entry = reclaim(jedis, stream);
+        return entry;
     }
 
     private StreamEntry reclaim(Jedis jedis, String stream) {

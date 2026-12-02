@@ -771,6 +771,12 @@ When `REDIS_ENABLED=true`, workers also consume tasks from Redis Streams instead
 | `panako.monitor.request` | `panako.monitor.response` | Monitor long audio for multiple matches |
 | `panako.monitor.refine.request` | `panako.monitor.refine.response` | Stage 3 refine (dedicated pool, `PANAKO_WORKER_MODE=refine`) |
 
+Priority Stage 1 is opt-in per container: `PANAKO_PRIORITY_ENABLED` (`true`/`false`, default `false`)
+and `PANAKO_PRIORITY_REQUEST_STREAM` (default `panako.monitor.priority.request`). When true, a
+`stage1` worker with `KAFKA_MODE` `ALL`/`MONITOR` reads this stream (non-blocking, group
+`REDIS_GROUP_ID`) before each read of `panako.monitor.request`; responses still go to
+`panako.monitor.response`. Ignored by `refine` workers and `STORE`-only workers.
+
 Set `REDIS_STORE_PATCH_ENABLED=false` to exclude `panako-store-patch` from a Redis
 STORE/ALL worker while continuing ingestion. Default: `true`. This pauses maintenance
 only for workers with this setting; queued requests remain in Redis.
