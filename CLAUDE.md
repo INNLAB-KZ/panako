@@ -59,6 +59,7 @@ Routes are registered in `PanakoHttpServer`: `health`, `stats`, `store`, `store/
 
 ## Deployment & Ops
 
-- Compose files are split by role: `docker-compose.yml` (API + store worker + ClickHouse), `.store.yml`, `.worker.yml` (multi-instance monitor workers), `.query.yml`, `.clickhouse.yml`, `.redis.yml`. They pull `innlabkz/ozen-panako:latest`, so rebuild and push the image to deploy code changes.
+- Monitor worker hosts each run one Compose project from `/home/bekzat/panako/`, using `deploy/monitor/docker-compose.yml` plus a per-host `.env` (see `deploy/monitor/README.md`).
+- Compose files in the repo root are split by role: `docker-compose.yml` (API + store worker + ClickHouse), `.store.yml`, `.worker.yml` (multi-instance monitor workers), `.query.yml`, `.clickhouse.yml`, `.redis.yml`. They pull `innlabkz/ozen-panako:latest`, so rebuild and push the image to deploy code changes.
 - `resources/scripts/quality/` holds recognition regression tooling. To compare a baseline JAR against a candidate JAR, run `RecognitionProbe` + `compare.py` (see that README); the Python tests there are `test_*.py`. Dated rollout and incident reports live in `quality/reports/` and the dated subdirectories. Keep production credentials, audio, and result artifacts out of Git.
 - ClickHouse shell: `docker exec -it ozen-clickhouse clickhouse-client`.
