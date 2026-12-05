@@ -1,0 +1,78 @@
+package be.panako.http;
+
+import be.panako.strategy.olaf.OlafFingerprint;
+import be.panako.strategy.olaf.OlafStrategy;
+import be.panako.util.Config;
+import be.panako.util.Key;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+/**
+ * Time arithmetic for unrecognized parts of a recording: which parts accepted tracks
+ * cover, which gaps remain, and the fingerprints of those gaps with absolute {@code t1}.
+ */
+final class UnmatchedGaps {
+
+	private UnmatchedGaps() {}
+
+	/**
+	 * Parts covered by accepted tracks, one interval per occurrence window. The
+	 * envelope of a track is not used: a track played twice would otherwise cover
+	 * everything between its two plays.
+	 */
+	static List<double[]> covered(List<MonitorHandler.MergedMatch> merged) {
+		List<double[]> covered = new ArrayList<>();
+		for (MonitorHandler.MergedMatch m : merged) {
+			for (MonitorHandler.MatchWindow w : m.windows) {
+				covered.add(new double[]{w.queryStart, w.queryEnd});
+			}
+		}
+		return covered;
+	}
+
+	/**
+	 * Parts of {@code [startSec, endSec)} not covered by any interval, keeping only
+	 * gaps of at least {@code minGapSec} seconds. Overlapping intervals are merged.
+	 */
+	static List<double[]> gaps(List<double[]> covered, double startSec, double endSec, double minGapSec) {
+		List<double[]> sorted = new ArrayList<>(covered);
+		sorted.sort(Comparator.comparingDouble(a -> a[0]));
+		List<double[]> gaps = new ArrayList<>();
+		double cursor = startSec;
+		for (double[] c : sorted) {
+			if (c[1] <= cursor) continue;
+			double gapEnd = Math.min(c[0], endSec);
+			if (gapEnd - cursor >= minGapSec) gaps.add(new double[]{cursor, gapEnd});
+			cursor = Math.max(cursor, c[1]);
+			if (cursor >= endSec) break;
+		}
+		if (endSec - cursor >= minGapSec) gaps.add(new double[]{cursor, endSec});
+		return gaps;
+	}
+
+	/**
+	 * Decodes each gap once and returns its fingerprints with {@code t1} counted
+	 * from the start of the recording. Assumes prints are decoded from audio, not
+	 * read from the OLAF print cache.
+	 */
+	static List<OlafFingerprint> extract(OlafStrategy strategy, String filePath, List<double[]> gaps) {
+		List<OlafFingerprint> all = new ArrayList<>();
+		for (double[] gap : gaps) {
+			int offsetBlocks = secondsToBlocks(gap[0]);
+			for (OlafFingerprint p : strategy.toFingerprints(filePath, gap[0], gap[1] - gap[0])) {
+				all.add(new OlafFingerprint(p.hash(), p.t1 + offsetBlocks));
+			}
+		}
+		return all;
+	}
+
+	static int secondsToBlocks(double seconds) {
+		return (int) Math.round(seconds / secondsPerBlock());
+	}
+
+	static double secondsPerBlock() {
+		return Config.getInt(Key.OLAF_STEP_SIZE) / (double) Config.getInt(Key.OLAF_SAMPLE_RATE);
+	}
+}

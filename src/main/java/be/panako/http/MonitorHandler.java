@@ -628,6 +628,17 @@ public class MonitorHandler implements HttpHandler {
 
 	static String buildResponseJson(Strategy strategy, List<QueryResult> results,
 									String recordingPath, long processingTimeMs) {
+		return buildResponseJson(computeMergedMatches(strategy, results, recordingPath),
+				recordingPath, processingTimeMs);
+	}
+
+	/**
+	 * Merges window hits into accepted tracks: clusters per track, optional boundary
+	 * refinement (needs {@code recordingPath}), then the score and percentage filter.
+	 * Sorted by query start.
+	 */
+	static List<MergedMatch> computeMergedMatches(Strategy strategy, List<QueryResult> results,
+												  String recordingPath) {
 		// Group by identifier
 		Map<String, List<QueryResult>> byId = new LinkedHashMap<>();
 		for (QueryResult r : results) {
@@ -707,7 +718,11 @@ public class MonitorHandler implements HttpHandler {
 
 		// Sort by query start time
 		merged.sort(Comparator.comparingDouble(mm -> mm.queryStart));
+		return merged;
+	}
 
+	/** Renders accepted tracks from {@link #computeMergedMatches} and the waveform (when {@code recordingPath} is set). */
+	static String buildResponseJson(List<MergedMatch> merged, String recordingPath, long processingTimeMs) {
 		StringBuilder json = new StringBuilder();
 		json.append("{");
 		json.append("\"status\":\"ok\",");

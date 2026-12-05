@@ -101,6 +101,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final RedisTaskDispatcher dispatcher;
 
 	private final MatchValidator validator = new MatchValidator();
+	/** Stores unrecognized gaps of full Stage-1 scans; {@code null} when disabled or in refine mode. */
+	private final UnmatchedFingerprints unmatched;
 	/** match_percentage threshold above which the upload is treated as a duplicate of an already-indexed track. */
 	private static final double CONTENT_DUP_MATCH_PERCENTAGE = 0.99;
 
@@ -117,6 +119,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 		this.writeLock = writeLock;
 		this.maxBytes = (long) maxUploadSizeMB * 1024L * 1024L;
 		this.workerMode = workerMode == null ? MODE_STAGE1 : workerMode.toLowerCase();
+		this.unmatched = this.workerMode.equals(MODE_STAGE1) && UnmatchedFingerprints.enabledInConfig()
+				? UnmatchedFingerprints.fromConfig() : null;
 
 		String mode = Config.get(Key.KAFKA_MODE).toUpperCase();
 		if (this.workerMode.equals(MODE_REFINE)) {
@@ -520,9 +524,18 @@ public class PanakoRedisStreamWorker implements Runnable {
 
 			long processingTimeMs = System.currentTimeMillis() - startTime;
 
-			String monitorJson = MonitorHandler.buildResponseJson(strategy, allResults, filePath, processingTimeMs);
+			List<MonitorHandler.MergedMatch> merged = MonitorHandler.computeMergedMatches(strategy, allResults, filePath);
+			String monitorJson = MonitorHandler.buildResponseJson(merged, filePath, processingTimeMs);
+			// Gaps go to the hot table before the response, so a refine task started from
+			// the response finds them. Only full scans: a segments request has no gaps of its own.
+			String unmatchedField = "";
+			if (unmatched != null && (segments == null || segments.isEmpty())) {
+				boolean stored = unmatched.storeGaps(recordingId, strategy, filePath, totalDuration, merged);
+				unmatchedField = "\"unmatched_stored\":" + stored + ",";
+			}
 			String json = "{\"recording_id\":\"" + HttpUtil.escapeJson(recordingId != null ? recordingId : "") + "\"," +
 					"\"duration_seconds\":" + HttpUtil.formatOneDecimal(totalDuration) + "," +
+					unmatchedField +
 					monitorJson.substring(1);
 
 			send(monitorResultStream, recordingId, json);

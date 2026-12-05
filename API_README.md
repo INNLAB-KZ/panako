@@ -796,6 +796,40 @@ When configured for `cdn-broadcast.ozenx.io` and
 parameters. Both `panako.monitor.request` and `panako.monitor.refine.request` use this shared
 download path.
 
+### Unmatched fingerprints
+
+Stage-1 can keep the fingerprints of the parts of a recording that no catalog track
+covered. They are stored in ClickHouse, so these parts can be scanned again later
+without the audio.
+
+| Variable | Default | Description |
+|---|---|---|
+| `UNMATCHED_ENABLED` | `FALSE` | Store unmatched fingerprints |
+| `UNMATCHED_CLICKHOUSE_URL` | empty | JDBC URL of the server that holds the tables; empty disables the feature |
+| `UNMATCHED_MIN_GAP_SECONDS` | `10` | Shortest gap whose fingerprints are stored |
+| `REFINE_SOURCE` | `AUDIO` | Reserved for refine workers; only `AUDIO` is implemented |
+
+Create the tables once, by hand, with `resources/sql/unmatched_tables.sql`, on the server
+`UNMATCHED_CLICKHOUSE_URL` points to. They are plain `MergeTree` tables and are not
+replicated, so every worker must use the same server. Workers never create these tables. If
+the tables are missing, nothing is stored and the worker logs a warning.
+
+- `olaf_unmatched_hot`: Stage-1 gaps, ordered by `(recording_id, t_abs)`, kept 3 days.
+- `olaf_unmatched_cold`: reserved for parts that refine also cannot recognize, ordered by
+  `hash`, kept 90 days.
+
+`t_abs` is the absolute OLAF block in the recording: `OLAF_STEP_SIZE / OLAF_SAMPLE_RATE`
+seconds per block, which is 8 ms with the defaults.
+
+When the feature is on, a Stage-1 response for a full scan (no `segments`) contains
+`"unmatched_stored": true|false`. Gaps are written before the response is published.
+A gap lies between the occurrence windows of accepted tracks; the whole recording is a gap
+when nothing is recognized. `false` means nothing was stored (ClickHouse error, missing
+tables, or no `recording_id`); recognition of the recording is not affected. One insert is
+made per recording, with `insert_deduplication_token` = `<recording_id>:hot`, so a
+retried task does not add rows. A second request with the same `recording_id` within the
+deduplication window keeps the first gaps.
+
 ### `panako-store-requests` — store by URL
 
 ```json
