@@ -21,8 +21,8 @@ import java.util.logging.Logger;
  * never creates them: it fails at start-up when they are missing, so a worker pointed
  * at the wrong server cannot quietly keep its own copy.</p>
  *
- * <p>Each insert carries {@code insert_deduplication_token} {@code <recording_id>:hot}
- * or {@code <recording_id>:cold}. With {@code non_replicated_deduplication_window} set
+ * <p>Each insert is synchronous ({@code async_insert = 0}) and carries
+ * {@code insert_deduplication_token} {@code <recording_id>:hot} or {@code <recording_id>:cold}. With {@code non_replicated_deduplication_window} set
  * on the tables, ClickHouse skips a retried insert for the same recording.</p>
  */
 public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorage {
@@ -83,7 +83,9 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 
 	private void insert(String table, String recordingId, String store, List<OlafFingerprint> prints) {
 		if (prints.isEmpty()) return;
-		String sql = "INSERT INTO " + table + " (recording_id, t_abs, hash) SETTINGS insert_deduplication_token = "
+		// Synchronous on purpose: the production profile enables async_insert, and the
+		// deduplication token must not depend on how the server buffers inserts.
+		String sql = "INSERT INTO " + table + " (recording_id, t_abs, hash) SETTINGS async_insert = 0, insert_deduplication_token = "
 				+ quote(recordingId + ":" + store) + " VALUES (?, ?, ?)";
 		try (Connection conn = getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
 			for (OlafFingerprint print : prints) {
