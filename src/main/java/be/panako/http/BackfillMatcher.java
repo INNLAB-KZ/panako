@@ -95,35 +95,34 @@ final class BackfillMatcher {
 		int trackBlocks = 0;
 		for (OlafFingerprint p : trackPrints) trackBlocks = Math.max(trackBlocks, p.t1);
 		final int trackLength = trackBlocks;
-		byRecording.forEach((recordingId, hits) -> {
-			for (List<OlafMatch> cluster : splitByOffset(hits, trackLength)) {
-				Occurrence o = evaluate(recordingId, cluster);
-				if (o != null) occurrences.add(o);
-			}
-		});
+		byRecording.forEach((recordingId, hits) -> occurrences.addAll(matchRecording(recordingId, hits, trackLength)));
 		occurrences.sort(java.util.Comparator.comparing((Occurrence o) -> o.recordingId)
 				.thenComparingDouble(o -> o.queryStart));
 		return occurrences;
 	}
 
 	/**
-	 * Splits hits of one recording into candidate plays by time offset
+	 * Finds the plays of the track in one recording by time offset
 	 * ({@code queryTime - matchTime}, the recording time where the track starts).
 	 * Hits of one play share an offset, apart from drift from playback speed, while
 	 * stray hits spread over all offsets. Time gaps cannot separate plays: stray hits
-	 * fill the time between them. The densest 2-second offset bin seeds a candidate;
-	 * it takes every remaining hit within the speed tolerance of that offset
+	 * fill the time between them. The densest 2-second offset bin seeds a candidate,
+	 * which first takes every remaining hit within the speed tolerance of that offset
 	 * ({@code OLAF_MAX_TIME_FACTOR} over the track length, at least 2 seconds).
+	 * When that wide candidate fails validation, a narrow one (one bin either side) is
+	 * tried instead: an edited broadcast that cuts a few seconds out of the track puts
+	 * its parts at offsets closer together than the speed tolerance, and the alignment
+	 * check rejects them as one play. Each part is then reported on its own.
 	 */
-	private static List<List<OlafMatch>> splitByOffset(List<OlafMatch> hits, int trackBlocks) {
+	private static List<Occurrence> matchRecording(String recordingId, List<OlafMatch> hits, int trackBlocks) {
 		int bin = UnmatchedGaps.secondsToBlocks(2.0);
 		double maxStretch = Math.max(Config.getFloat(Key.OLAF_MAX_TIME_FACTOR) - 1.0,
 				1.0 - Config.getFloat(Key.OLAF_MIN_TIME_FACTOR));
 		int tolerance = Math.max(bin, (int) Math.ceil(trackBlocks * maxStretch));
 		int minUnfiltered = Config.getInt(Key.OLAF_MIN_HITS_UNFILTERED);
 
+		List<Occurrence> found = new ArrayList<>();
 		List<OlafMatch> pool = new ArrayList<>(hits);
-		List<List<OlafMatch>> candidates = new ArrayList<>();
 		while (pool.size() >= minUnfiltered) {
 			Map<Integer, Integer> counts = new HashMap<>();
 			for (OlafMatch m : pool) counts.merge(Math.floorDiv(offset(m), bin), 1, Integer::sum);
@@ -137,15 +136,45 @@ final class BackfillMatcher {
 			}
 			if (bestCount < minUnfiltered) break;
 			int center = bestBin * bin + bin / 2;
-			List<OlafMatch> candidate = new ArrayList<>();
-			List<OlafMatch> rest = new ArrayList<>();
-			for (OlafMatch m : pool) {
-				if (Math.abs(offset(m) - center) <= tolerance) candidate.add(m); else rest.add(m);
+			int[] widths = tolerance > bin ? new int[]{tolerance, bin} : new int[]{bin};
+			List<OlafMatch> rest = null;
+			for (int width : widths) {
+				List<OlafMatch> candidate = new ArrayList<>();
+				rest = new ArrayList<>();
+				for (OlafMatch m : pool) {
+					if (Math.abs(offset(m) - center) <= width) candidate.add(m); else rest.add(m);
+				}
+				Occurrence o = evaluate(recordingId, candidate);
+				if (o != null) {
+					found.add(o);
+					break;
+				}
 			}
-			candidates.add(candidate);
+			// The narrow candidate leaves the most hits for later rounds; it is always
+			// removed, matched or not, so the loop ends.
 			pool = rest;
 		}
-		return candidates;
+		return dropOverlapped(found);
+	}
+
+	/**
+	 * Drops weaker occurrences that mostly overlap a stronger one in recording time.
+	 * A repeated part of the track (a chorus) also matches the recording at another
+	 * track position, which shows up as a short, low-score occurrence inside the real play.
+	 */
+	private static List<Occurrence> dropOverlapped(List<Occurrence> found) {
+		List<Occurrence> byScore = new ArrayList<>(found);
+		byScore.sort((a, b) -> Integer.compare(b.score, a.score));
+		List<Occurrence> kept = new ArrayList<>();
+		for (Occurrence o : byScore) {
+			boolean covered = false;
+			for (Occurrence k : kept) {
+				double overlap = Math.min(o.queryEnd, k.queryEnd) - Math.max(o.queryStart, k.queryStart);
+				if (overlap > 0.5 * (o.queryEnd - o.queryStart)) { covered = true; break; }
+			}
+			if (!covered) kept.add(o);
+		}
+		return kept;
 	}
 
 	private static int offset(OlafMatch m) {

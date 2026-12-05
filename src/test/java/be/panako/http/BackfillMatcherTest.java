@@ -65,6 +65,72 @@ class BackfillMatcherTest {
 		}
 	}
 
+	@Test
+	void editedPlayWithSecondsCutOutIsFoundInParts() throws Exception {
+		Path track = directory.resolve("track.wav");
+		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=120:c=white:r=16000:s=4242",
+				"-ac", "1", "-y", track.toString());
+		// Radio edit: 0-40 noise, track 0-50 at 40-90, track 62-120 at 90-148 (12 s cut), 148-188 noise.
+		// The two parts sit 12 s apart in offset, inside the 5 % speed tolerance of a 120 s track.
+		Path edited = directory.resolve("edited.wav");
+		run("ffmpeg", "-v", "error",
+				"-f", "lavfi", "-i", "anoisesrc=d=40:c=pink:r=16000:s=7",
+				"-i", track.toString(),
+				"-i", track.toString(),
+				"-f", "lavfi", "-i", "anoisesrc=d=40:c=brown:r=16000:s=9",
+				"-filter_complex", "[1]atrim=0:50,asetpts=N/SR/TB[a];[2]atrim=62:120,asetpts=N/SR/TB[b];"
+						+ "[0][a][b][3]concat=n=4:v=0:a=1",
+				"-ac", "1", "-ar", "16000", "-y", edited.toString());
+
+		OlafStrategy strategy = new OlafStrategy();
+		OlafUnmatchedStorageMemory cold = new OlafUnmatchedStorageMemory();
+		cold.insertCold("rec-edited", strategy.toFingerprints(edited.toString()));
+
+		List<BackfillMatcher.Occurrence> found = BackfillMatcher.find(strategy.toFingerprints(track.toString()), cold);
+
+		assertEquals(2, found.size(), "one occurrence per part of the edit");
+		assertEquals(40, found.get(0).queryStart, 2.0);
+		assertEquals(90, found.get(0).queryEnd, 2.0);
+		assertEquals(0, found.get(0).refStart, 2.0);
+		assertEquals(90, found.get(1).queryStart, 2.0);
+		assertEquals(148, found.get(1).queryEnd, 2.0);
+		assertEquals(62, found.get(1).refStart, 2.0);
+	}
+
+	@Test
+	void repeatedPartOfTrackInsideAPlayIsNotReportedTwice() throws Exception {
+		// Track with a "chorus": a 15 s noise segment that appears at 20 s and again at 70 s.
+		Path chorus = directory.resolve("chorus.wav");
+		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=15:c=white:r=16000:s=55",
+				"-ac", "1", "-y", chorus.toString());
+		Path track = directory.resolve("track.wav");
+		run("ffmpeg", "-v", "error",
+				"-f", "lavfi", "-i", "anoisesrc=d=20:c=white:r=16000:s=1",
+				"-i", chorus.toString(),
+				"-f", "lavfi", "-i", "anoisesrc=d=35:c=white:r=16000:s=2",
+				"-i", chorus.toString(),
+				"-f", "lavfi", "-i", "anoisesrc=d=20:c=white:r=16000:s=3",
+				"-filter_complex", "[0][1][2][3][4]concat=n=5:v=0:a=1",
+				"-ac", "1", "-ar", "16000", "-y", track.toString());
+		Path rec = directory.resolve("rec.wav");
+		run("ffmpeg", "-v", "error",
+				"-f", "lavfi", "-i", "anoisesrc=d=40:c=pink:r=16000:s=7",
+				"-i", track.toString(),
+				"-f", "lavfi", "-i", "anoisesrc=d=40:c=brown:r=16000:s=9",
+				"-filter_complex", "[0][1][2]concat=n=3:v=0:a=1",
+				"-ac", "1", "-ar", "16000", "-y", rec.toString());
+
+		OlafStrategy strategy = new OlafStrategy();
+		OlafUnmatchedStorageMemory cold = new OlafUnmatchedStorageMemory();
+		cold.insertCold("rec", strategy.toFingerprints(rec.toString()));
+
+		List<BackfillMatcher.Occurrence> found = BackfillMatcher.find(strategy.toFingerprints(track.toString()), cold);
+
+		assertEquals(1, found.size(), "the chorus repeat must not add an occurrence");
+		assertEquals(40, found.get(0).queryStart, 2.0);
+		assertEquals(145, found.get(0).queryEnd, 2.0);
+	}
+
 	private static void run(String... command) throws Exception {
 		Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
 		String output = new String(process.getInputStream().readAllBytes());
