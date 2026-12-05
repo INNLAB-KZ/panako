@@ -47,9 +47,17 @@ REFINE_SOURCE=AUTO   # refine services only; AUDIO keeps the old behaviour
 ```
 
 The tables exist only on ch01 (Main, `resources/sql/unmatched_tables.sql`), so the URL
-always points at 10.0.1.2, also on hosts whose `OLAF_CLICKHOUSE_URL` is a replica. A host
-without a route to 10.0.1.2 (46.224.159.198) must keep the feature off: its Stage-1
-responses would report `unmatched_stored:false`, and refine would fall back to audio.
+points at 10.0.1.2, also on hosts whose `OLAF_CLICKHOUSE_URL` is a replica.
+
+46.224.159.198 has no route to 10.0.1.2. Its URL points at replica 10.0.0.12, which has
+proxy tables that forward every insert and read to ch01
+(`resources/sql/unmatched_replica_proxy.sql`, set up 2026-12-05). Use the credentials of
+10.0.0.12 for that URL.
+
+The 2026-12-05 setup also added `users.d/query-log-size.xml` on ch01, 10.0.0.12 and
+10.0.0.10 (`log_queries_min_type=QUERY_FINISH`, `log_queries_cut_to_length=2000`).
+Before it, `query_log` on ch01 grew 70-175 GiB per day, because every catalog lookup logs
+a 1000-hash `IN` list.
 
 ## Operations
 
