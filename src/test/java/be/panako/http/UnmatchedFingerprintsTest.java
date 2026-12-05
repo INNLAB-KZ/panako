@@ -82,6 +82,7 @@ class UnmatchedFingerprintsTest {
 			}
 			@Override public List<OlafFingerprint> readHot(String recordingId) { return List.of(); }
 			@Override public void insertCold(String recordingId, List<OlafFingerprint> prints) { }
+			@Override public List<ColdHit> findCold(java.util.Collection<Long> hashes) { return List.of(); }
 		};
 		UnmatchedFingerprints unmatched = new UnmatchedFingerprints(() -> {
 			opens.incrementAndGet();

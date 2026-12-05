@@ -9,6 +9,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -115,6 +116,33 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 			throw new IllegalStateException("Failed to read unmatched fingerprints for " + recordingId, e);
 		}
 		return prints;
+	}
+
+	/** Batches of 1000 hashes keep the IN list small, as in {@link OlafStorageClickHouse#processQueryQueue}. */
+	@Override
+	public List<ColdHit> findCold(Collection<Long> hashes) {
+		List<Long> all = new ArrayList<>(new java.util.LinkedHashSet<>(hashes));
+		List<ColdHit> hits = new ArrayList<>();
+		int batchSize = 1000;
+		try (Connection conn = getConnection(); Statement stmt = conn.createStatement()) {
+			for (int i = 0; i < all.size(); i += batchSize) {
+				StringBuilder sql = new StringBuilder("SELECT recording_id, t_abs, hash FROM " + COLD_TABLE + " WHERE hash IN (");
+				List<Long> batch = all.subList(i, Math.min(i + batchSize, all.size()));
+				for (int j = 0; j < batch.size(); j++) {
+					if (j > 0) sql.append(',');
+					sql.append(batch.get(j).longValue());
+				}
+				sql.append(')');
+				try (ResultSet rs = stmt.executeQuery(sql.toString())) {
+					while (rs.next()) {
+						hits.add(new ColdHit(rs.getString(1), rs.getInt(2), rs.getLong(3)));
+					}
+				}
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to search unmatched fingerprints", e);
+		}
+		return hits;
 	}
 
 	/** ClickHouse string literal; the token is built from a recording id, which is external input. */

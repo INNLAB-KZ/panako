@@ -294,7 +294,91 @@ public class OlafStrategy extends Strategy {
 		return (float) centerBinFrequencyInHz;
 	}
 
-	private int mostCommonDeltaTforHitList(List<OlafMatch> hitList) {
+	/** Hits of one candidate that line up in time, and the time factor they imply. */
+	public static final class FilteredHits {
+		/** Aligned hits, ordered by query time. */
+		public final List<OlafMatch> hits;
+		/** Playback speed of the query relative to the reference (1 = same speed). */
+		public final float timeFactor;
+
+		FilteredHits(List<OlafMatch> hits, float timeFactor) {
+			this.hits = hits;
+			this.timeFactor = timeFactor;
+		}
+	}
+
+	/**
+	 * Fits a line through the most common time offsets of the first and last hits of
+	 * one candidate and keeps the hits within {@code OLAF_QUERY_RANGE} of that line.
+	 * Sorts {@code hitlist} by query time.
+	 *
+	 * @param hitlist All hits of one candidate; must not be empty
+	 * @param minimumUnfilteredHits Lower bound for the size of the first/last hit samples
+	 * @return The aligned hits, or {@code null} when the time factor is outside
+	 *         {@code OLAF_MIN_TIME_FACTOR}..{@code OLAF_MAX_TIME_FACTOR}
+	 */
+	public static FilteredHits filterHits(List<OlafMatch> hitlist, int minimumUnfilteredHits) {
+		//sort by query time
+		Collections.sort(hitlist, (Comparator<? super OlafMatch>) (OlafMatch a, OlafMatch b) -> Integer.valueOf(a.queryTime).compareTo(Integer.valueOf(b.queryTime)));
+
+		//view the first and last hits (max 250)
+		int maxPartListSize = Config.getInt(Key.OLAF_HIT_PART_MAX_SIZE);
+		int partDivider = Config.getInt(Key.OLAF_HIT_PART_DIVIDER);
+		int partListLength = Math.min(maxPartListSize,Math.max(minimumUnfilteredHits,hitlist.size()/partDivider));
+		partListLength = Math.min(partListLength, hitlist.size());
+
+		List<OlafMatch> firstHits = hitlist.subList(0, partListLength);
+		List<OlafMatch> lastHits  = hitlist.subList(hitlist.size()-partListLength, hitlist.size());
+
+		//find the first x1 where delta t is equals to the median delta t
+		float y1 = mostCommonDeltaTforHitList(firstHits);
+		float x1 = 0;
+		for(int i = 0 ; i < firstHits.size() ; i++) {
+			OlafMatch hit = firstHits.get(i);
+			int diff = hit.deltaT();
+			if(diff == y1) {
+				x1 = hit.queryTime;
+				break;
+			}
+		}
+
+		//find the first x2 where delta t is equals to the median delta t
+		float y2 = mostCommonDeltaTforHitList(lastHits);
+		float x2 = 0;
+		for(int i = lastHits.size() - 1 ; i >= 0 ; i--) {
+			OlafMatch hit = lastHits.get(i);
+			int diff = hit.deltaT();
+			if(diff == y2) {
+				x2 = hit.queryTime;
+				break;
+			}
+		}
+
+		float slope = (y2-y1)/(x2-x1);
+		float offset = -x1 * slope + y1;
+		float timeFactor = 1-slope;
+
+		//only continue processing when time factor is reasonable
+		if(!(timeFactor > Config.getFloat(Key.OLAF_MIN_TIME_FACTOR) && timeFactor < Config.getFloat(Key.OLAF_MAX_TIME_FACTOR))) {
+			return null;
+		}
+
+		//threshold in time bins
+		double threshold = Config.getFloat(Key.OLAF_QUERY_RANGE);
+		List<OlafMatch> filteredHits = new ArrayList<>();
+		for (OlafMatch hit : hitlist) {
+			float yActual = hit.deltaT();
+			float x = hit.queryTime;
+			float yPredicted = slope * x + offset;
+			//should be within an expected range
+			if(Math.abs(yActual-yPredicted) <= threshold) {
+				filteredHits.add(hit);
+			}
+		}
+		return new FilteredHits(filteredHits, timeFactor);
+	}
+
+	private static int mostCommonDeltaTforHitList(List<OlafMatch> hitList) {
 		Map<Integer,Integer> countPerDiff = new HashMap<>();
 		hitList.forEach(hit -> {
 			// Reuse the boxed key for lookup and update. Keep HashMap insertion
@@ -394,72 +478,12 @@ public class OlafStrategy extends Strategy {
 		 hitsPerIdentifer.forEach((identifier, hitlist) -> {
 			 //System.out.println("Matches " + identifier + " matches " + hitlist.size());
 			 
-			 //sort by query time
-			 Collections.sort(hitlist, (Comparator<? super OlafMatch>) (OlafMatch a, OlafMatch b) -> Integer.valueOf(a.queryTime).compareTo(Integer.valueOf(b.queryTime)));
-			
-			 //view the first and last hits (max 250)
-			 int maxPartListSize = Config.getInt(Key.OLAF_HIT_PART_MAX_SIZE);
-			 int partDivider = Config.getInt(Key.OLAF_HIT_PART_DIVIDER);
-			 int partListLength = Math.min(maxPartListSize,Math.max(minimumUnfilteredHits,hitlist.size()/partDivider));
-
-			 List<OlafMatch> firstHits = hitlist.subList(0, partListLength);
-			 List<OlafMatch> lastHits  = hitlist.subList(hitlist.size()-partListLength, hitlist.size());
-			 
-			//find the first x1 where delta t is equals to the median delta t
-			 float y1 = mostCommonDeltaTforHitList(firstHits);
-			 float x1 = 0;
-			 for(int i = 0 ; i < firstHits.size() ; i++) {
-				 OlafMatch hit = firstHits.get(i);
-				 int diff = hit.deltaT();
-				 if(diff == y1) {
-					 x1 = hit.queryTime;
-					 break;
-				 }
-			 }
-
-			//find the first x2 where delta t is equals to the median delta t
-			 float y2 = mostCommonDeltaTforHitList(lastHits);
-			 float x2 = 0;
-			 for(int i = lastHits.size() - 1 ; i >= 0 ; i--) {
-				 OlafMatch hit = lastHits.get(i);
-				 int diff = hit.deltaT();
-				 if(diff == y2) {
-					 x2 = hit.queryTime;
-					 break;
-				 }
-			 }
-			 
-			 float slope = (y2-y1)/(x2-x1);
-			 float offset = -x1 * slope + y1;
-			 float timeFactor = 1-slope;
-
-			 //System.out.printf("slope %f  offset %f (blocks) time factor %f (percentage) hit list size %d , last hit list size %d, first hit list size %d, id %d\n",slope,offset,timeFactor, hitlist.size(), lastHits.size(), firstHits.size() , identifier);
-			 
-			 //threshold in time bins
-			 double threshold = Config.getFloat(Key.OLAF_QUERY_RANGE);
-			 
-			 //only continue processing when time factor is reasonable
-			 if(timeFactor > Config.getFloat(Key.OLAF_MIN_TIME_FACTOR) && timeFactor < Config.getFloat(Key.OLAF_MAX_TIME_FACTOR)) {
-				 List<OlafMatch> filteredHits = new ArrayList<>();
-				 
-				 hitlist.forEach( hit ->{				 
-					 float yActual = hit.deltaT();
-					 float x = hit.queryTime;
-					 float yPredicted = slope * x + offset;
-					 
-					 //should be within an expected range
-					 boolean yInExpectedRange = Math.abs(yActual-yPredicted) <= threshold ; 
-					 
-					 //if(hit.identifier!= FileUtils.getIdentifier(queryPath))
-						 //System.out.printf("pred: %f  actual: %f   dif abs: %f  threshold %f \n",yPredicted, yActual,Math.abs(yActual-yPredicted), threshold);
-					 
-					 if(yInExpectedRange) {
-						 filteredHits.add(hit);
-					 }
-				 });
-				 
-				 //ignore resources with too few filtered hits remaining
-				 if(filteredHits.size() > minimumFilteredHits) {
+			 FilteredHits aligned = filterHits(hitlist, minimumUnfilteredHits);
+			 //ignore resources with a bad time factor or too few filtered hits remaining
+			 if(aligned == null || aligned.hits.size() <= minimumFilteredHits) return;
+			 final List<OlafMatch> filteredHits = aligned.hits;
+			 final float timeFactor = aligned.timeFactor;
+			 {
 					 float minDuration = Config.getFloat(Key.OLAF_MIN_MATCH_DURATION);
 					 float queryStart = blocksToSeconds(filteredHits.get(0).queryTime);
 					 float queryStop = blocksToSeconds(filteredHits.get(filteredHits.size()-1).queryTime);
@@ -503,7 +527,6 @@ public class OlafStrategy extends Strategy {
 						 }
 					 }
 				 }
-			 }
 		 });
 
 		 //fallback to simple histogram method

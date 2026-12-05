@@ -847,6 +847,52 @@ fingerprints of the `recording_id`:
 
 Keep sending `audio_url` in refine requests: it is the fallback.
 
+### Backfill: new tracks in old recordings
+
+With `BACKFILL_ENABLED=TRUE` (plus the unmatched storage), a Redis worker that handles store
+(`KAFKA_MODE` `ALL` or `STORE`) finds each newly stored track in `olaf_unmatched_cold`, that
+is, in recordings where it played before it was in the catalog.
+
+| Variable | Default | Description |
+|---|---|---|
+| `BACKFILL_ENABLED` | `FALSE` | Publish a backfill request after each store and consume backfill requests |
+| `BACKFILL_REQUEST_STREAM` | `panako.backfill.request` | Request stream |
+| `BACKFILL_RESPONSE_STREAM` | `panako.backfill.response` | Result stream |
+| `BACKFILL_MAX_HITS_PER_HASH` | `1000` | Cold hits of a more common hash are ignored as noise |
+
+After a store with status `ok`, and after its result is published, the worker adds a request.
+`already_exists`, `already_indexed_match` and failed stores add none. A failure to publish
+the request is logged and does not change the store result.
+
+```json
+{"resource_id": 1612789453, "isrc": "DGA062269137", "filename": "DGA062269137.m4a",
+ "audio_url": "https://.../tracks/DGA062269137.m4a"}
+```
+
+The worker downloads the track again and fingerprints it. This is cheaper than reading the
+track's fingerprints from `olaf_fingerprints`, which is ordered by hash. It then looks up
+the track's hashes (±`OLAF_QUERY_RANGE`) in the cold table. Hits are grouped per
+recording and split into plays by time offset. Each play passes the same time alignment as
+a monitor window and the `MONITOR_MIN_SCORE` / `MONITOR_MIN_PERCENTAGE` thresholds.
+
+```json
+{"status": "ok", "resource_id": 1612789453, "isrc": "DGA062269137",
+ "filename": "DGA062269137.m4a", "processing_time_ms": 914, "matches_count": 1,
+ "matches": [{"recording_id": "01a22bed-fbb8-7db5-84f5-b2a022265d82",
+              "query_start_seconds": 77.4, "query_end_seconds": 258.4,
+              "match_start_seconds": 2.4, "match_end_seconds": 183.4,
+              "score": 2500, "match_percentage": 0.945, "time_factor": 1.000}]}
+```
+
+`query_*` is the time in the recording and `match_*` is the time in the track. A track
+played twice in one recording gives two entries. Errors are
+`{"status":"error","resource_id":...,"error":"..."}`.
+
+Delivery is at least once, and a re-stored track can be backfilled again, so the consumer
+deduplicates by `(recording_id, resource_id, query_start_seconds)`. To backfill an older
+track, add a request to `panako.backfill.request` by hand. Tracks stored through the HTTP
+API (`/store`, `/store/url`, `/store/fingerprints`) add no request.
+
 ### `panako-store-requests` — store by URL
 
 ```json

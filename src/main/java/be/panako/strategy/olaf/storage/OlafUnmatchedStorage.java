@@ -4,6 +4,7 @@ import be.panako.strategy.olaf.OlafFingerprint;
 import be.panako.util.Config;
 import be.panako.util.Key;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -28,6 +29,22 @@ public interface OlafUnmatchedStorage {
 
 	/** Stores the prints refine could not recognize, in a single insert. */
 	void insertCold(String recordingId, List<OlafFingerprint> prints);
+
+	/** One cold print of a recording whose hash was asked for. */
+	final class ColdHit {
+		public final String recordingId;
+		public final int tAbs;
+		public final long hash;
+
+		public ColdHit(String recordingId, int tAbs, long hash) {
+			this.recordingId = recordingId;
+			this.tAbs = tAbs;
+			this.hash = hash;
+		}
+	}
+
+	/** Every cold print whose hash is one of {@code hashes}, across all recordings. */
+	List<ColdHit> findCold(Collection<Long> hashes);
 
 	/**
 	 * The configured store, or empty when {@link Key#UNMATCHED_ENABLED} is false or

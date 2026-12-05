@@ -547,6 +547,22 @@ public enum Key{
 	 */
 	REFINE_SOURCE("AUDIO"),
 
+	/**
+	 * After a Redis store with status {@code ok}, publish a backfill request for the new
+	 * track, and consume backfill requests: find the track in the cold unmatched
+	 * fingerprints and publish where it played. Needs the unmatched storage.
+	 */
+	BACKFILL_ENABLED("FALSE"),
+
+	/** Redis stream of backfill requests ({@code resource_id}, {@code isrc}, {@code filename}, {@code audio_url}). */
+	BACKFILL_REQUEST_STREAM("panako.backfill.request"),
+
+	/** Redis stream of backfill results. */
+	BACKFILL_RESPONSE_STREAM("panako.backfill.response"),
+
+	/** Cold hits of one hash above this count are ignored as noise (silence, tones). */
+	BACKFILL_MAX_HITS_PER_HASH(1000),
+
 
 	///////////////////Kafka config
 

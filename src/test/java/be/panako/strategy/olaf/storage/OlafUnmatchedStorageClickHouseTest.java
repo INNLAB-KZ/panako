@@ -56,6 +56,13 @@ class OlafUnmatchedStorageClickHouseTest {
 					storage.insertCold(recording, prints.subList(0, 2));
 					storage.insertCold(recording, prints.subList(0, 2));
 					assertEquals(2, count(statement, "olaf_unmatched_cold"));
+					// Cold holds hashes 300 (t 30) and 100 (t 10); 200 is only hot.
+					List<OlafUnmatchedStorage.ColdHit> hits = new java.util.ArrayList<>(
+							storage.findCold(List.of(200L, 999L, 300L, 300L)));
+					assertEquals(1, hits.size(), "Only cold hashes are found, each once");
+					assertEquals(recording, hits.get(0).recordingId);
+					assertEquals(30, hits.get(0).tAbs);
+					assertEquals(300L, hits.get(0).hash);
 					assertEquals(4, count(statement, "olaf_unmatched_hot"));
 				}
 			} finally {

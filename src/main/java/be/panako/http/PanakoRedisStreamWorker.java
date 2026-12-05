@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
@@ -109,6 +110,10 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final UnmatchedFingerprints unmatched;
 	/** Refine scans stored gap fingerprints first and downloads audio only when none are stored. */
 	private final boolean refineFromPrints;
+	/** Publishes a backfill request after each new store and consumes the backfill stream. */
+	private final boolean backfillEnabled;
+	private final String backfillRequestStream;
+	private final String backfillResponseStream;
 	/** match_percentage threshold above which the upload is treated as a duplicate of an already-indexed track. */
 	private static final double CONTENT_DUP_MATCH_PERCENTAGE = 0.99;
 
@@ -134,8 +139,15 @@ public class PanakoRedisStreamWorker implements Runnable {
 		this.refineFromPrints = this.workerMode.equals(MODE_REFINE)
 				&& "AUTO".equalsIgnoreCase(Config.get(Key.REFINE_SOURCE).trim())
 				&& UnmatchedFingerprints.enabledInConfig();
+		String kafkaMode = Config.get(Key.KAFKA_MODE).toUpperCase();
+		this.backfillEnabled = !this.workerMode.equals(MODE_REFINE)
+				&& (kafkaMode.equals("ALL") || kafkaMode.equals("STORE"))
+				&& Config.getBoolean(Key.BACKFILL_ENABLED)
+				&& UnmatchedFingerprints.enabledInConfig();
+		this.backfillRequestStream = backfillEnabled ? Config.get(Key.BACKFILL_REQUEST_STREAM) : "";
+		this.backfillResponseStream = backfillEnabled ? Config.get(Key.BACKFILL_RESPONSE_STREAM) : "";
 		this.unmatched = (this.workerMode.equals(MODE_STAGE1) && UnmatchedFingerprints.enabledInConfig())
-				|| refineFromPrints
+				|| refineFromPrints || backfillEnabled
 				? (unmatchedOverride != null ? unmatchedOverride : UnmatchedFingerprints.fromConfig()) : null;
 
 		String mode = Config.get(Key.KAFKA_MODE).toUpperCase();
@@ -168,6 +180,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 				}
 			}
 			if (mode.equals("ALL") || mode.equals("MONITOR")) streams.add(monitorRequestStream);
+			if (backfillEnabled) streams.add(backfillRequestStream);
 		}
 		this.subscribedStreams = streams;
 
@@ -307,6 +320,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 				handleMonitorRequest(key, body);
 			} else if (stream.equals(patchRequestStream)) {
 				handlePatchRequest(key, body);
+			} else if (backfillEnabled && stream.equals(backfillRequestStream)) {
+				handleBackfillRequest(key, body);
 			} else {
 				LOG.warning("Unknown stream: " + stream);
 			}
@@ -315,9 +330,11 @@ public class PanakoRedisStreamWorker implements Runnable {
 			String responseStream;
 			if (stream.equals(storeRequestStream)) responseStream = storeResultStream;
 			else if (stream.equals(patchRequestStream)) responseStream = patchResultStream;
+			else if (backfillEnabled && stream.equals(backfillRequestStream)) responseStream = backfillResponseStream;
 			else responseStream = monitorResultStream;
 			try {
-				sendError(responseStream, key, e.getMessage());
+				if (responseStream.equals(backfillResponseStream)) sendBackfillError(key, e.getMessage());
+				else sendError(responseStream, key, e.getMessage());
 			} catch (Exception sendErr) {
 				LOG.log(Level.WARNING, "Failed to send error response", sendErr);
 				throw new IllegalStateException("Failed to publish Redis error result", sendErr);
@@ -458,6 +475,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 			json.append("}");
 			send(storeResultStream, requestId, json.toString());
 			LOG.info("Redis store completed: " + filename + " in " + processingTimeMs + "ms");
+			if (backfillEnabled) publishBackfillRequest(identifier, isrc, filename, audioUrl);
 
 		} catch (Exception e) {
 			LOG.log(Level.SEVERE, "Redis store failed for " + audioUrl, e);
@@ -572,6 +590,88 @@ public class PanakoRedisStreamWorker implements Runnable {
 		} finally {
 			if (audioFile != null) {
 				try { Files.deleteIfExists(audioFile); } catch (IOException ignored) {}
+			}
+		}
+	}
+
+	/** Best effort: the store already succeeded and its result is published. */
+	private void publishBackfillRequest(int identifier, String isrc, String filename, String audioUrl) {
+		String request = "{\"resource_id\":" + identifier
+				+ ",\"isrc\":\"" + HttpUtil.escapeJson(isrc) + "\""
+				+ ",\"filename\":\"" + HttpUtil.escapeJson(filename) + "\""
+				+ ",\"audio_url\":\"" + HttpUtil.escapeJson(audioUrl) + "\"}";
+		try {
+			send(backfillRequestStream, String.valueOf(identifier), request);
+		} catch (Exception e) {
+			LOG.log(Level.WARNING, "Could not publish backfill request for " + identifier, e);
+		}
+	}
+
+	/**
+	 * Finds a newly stored track in the cold unmatched fingerprints. The track is
+	 * downloaded again: reading its prints from {@code olaf_fingerprints} by
+	 * resource would scan the whole catalog, which is ordered by hash.
+	 */
+	private void handleBackfillRequest(String key, String body) {
+		Long resourceId = extractJsonLong(body, "resource_id");
+		String isrc = extractJsonString(body, "isrc");
+		String filename = extractJsonString(body, "filename");
+		String audioUrl = extractJsonString(body, "audio_url");
+		String responseKey = resourceId != null ? String.valueOf(resourceId) : key;
+		if (audioUrl == null || audioUrl.isEmpty()) {
+			sendBackfillError(responseKey, "Missing 'audio_url'");
+			return;
+		}
+		if (!(strategy instanceof be.panako.strategy.olaf.OlafStrategy)) {
+			sendBackfillError(responseKey, "Backfill requires the OLAF strategy");
+			return;
+		}
+		Path trackFile = null;
+		try {
+			trackFile = Files.createTempFile("panako_backfill_", "_" + (filename != null ? filename : "track"));
+			try {
+				AudioDownloadRouter.download(audioUrl, trackFile, maxBytes);
+			} catch (IOException e) {
+				sendBackfillError(responseKey, "Download failed: " + e.getMessage());
+				return;
+			}
+			long startTime = System.currentTimeMillis();
+			List<OlafFingerprint> prints =
+					((be.panako.strategy.olaf.OlafStrategy) strategy).toFingerprints(trackFile.toAbsolutePath().toString());
+			List<BackfillMatcher.Occurrence> found = unmatched.backfill(prints);
+			long processingTimeMs = System.currentTimeMillis() - startTime;
+
+			StringBuilder json = new StringBuilder();
+			json.append("{\"status\":\"ok\"");
+			json.append(",\"resource_id\":").append(resourceId != null ? String.valueOf(resourceId) : "null");
+			json.append(",\"isrc\":").append(StoreFingerprintsHandler.jsonNullableString(isrc));
+			json.append(",\"filename\":").append(StoreFingerprintsHandler.jsonNullableString(filename));
+			json.append(",\"processing_time_ms\":").append(processingTimeMs);
+			json.append(",\"matches_count\":").append(found.size());
+			json.append(",\"matches\":[");
+			for (int i = 0; i < found.size(); i++) {
+				BackfillMatcher.Occurrence o = found.get(i);
+				if (i > 0) json.append(',');
+				json.append("{\"recording_id\":\"").append(HttpUtil.escapeJson(o.recordingId)).append("\"");
+				json.append(",\"query_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryStart));
+				json.append(",\"query_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryEnd));
+				json.append(",\"match_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refStart));
+				json.append(",\"match_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refEnd));
+				json.append(",\"score\":").append(o.score);
+				json.append(",\"match_percentage\":").append(String.format(Locale.ROOT, "%.3f", o.matchPercentage));
+				json.append(",\"time_factor\":").append(String.format(Locale.ROOT, "%.3f", o.timeFactor));
+				json.append('}');
+			}
+			json.append("]}");
+			send(backfillResponseStream, responseKey, json.toString());
+			LOG.info("Redis backfill completed: " + responseKey + " found in " + found.size()
+					+ " places in " + processingTimeMs + "ms");
+		} catch (Exception e) {
+			LOG.log(Level.SEVERE, "Redis backfill failed for " + responseKey, e);
+			sendBackfillError(responseKey, e.getMessage());
+		} finally {
+			if (trackFile != null) {
+				try { Files.deleteIfExists(trackFile); } catch (IOException ignored) {}
 			}
 		}
 	}
@@ -761,6 +861,15 @@ public class PanakoRedisStreamWorker implements Runnable {
 				",\"recording_id\":\"" + HttpUtil.escapeJson(key != null ? key : "") + "\"" +
 				",\"error\":\"" + HttpUtil.escapeJson(message != null ? message : "unknown") + "\"}";
 		send(stream, key, json);
+	}
+
+	/** Backfill errors name the track ({@code resource_id}), not a recording. */
+	private void sendBackfillError(String resourceKey, String message) {
+		String id = resourceKey != null && resourceKey.matches("-?[0-9]+") ? resourceKey : "null";
+		String json = "{\"status\":\"error\"" +
+				",\"resource_id\":" + id +
+				",\"error\":\"" + HttpUtil.escapeJson(message != null ? message : "unknown") + "\"}";
+		send(backfillResponseStream, resourceKey, json);
 	}
 
 	// ─────────────────────────────────────────────────────────────────────
