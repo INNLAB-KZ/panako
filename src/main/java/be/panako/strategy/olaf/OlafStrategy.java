@@ -212,7 +212,15 @@ public class OlafStrategy extends Strategy {
 		return toFingerprints(resource,0,MAX_TIME);
 	}
 
-	private List<OlafFingerprint> toFingerprints(String resource,double startTimeOffset,double numberOfSeconds){
+	/**
+	 * Extracts fingerprints for part of a resource.
+	 * @param resource The path to the audio resource
+	 * @param startTimeOffset Start of the part, in seconds
+	 * @param numberOfSeconds Length of the part, in seconds
+	 * @return Fingerprints. When decoded from audio, {@code t1} counts blocks from
+	 *         {@code startTimeOffset}; prints read from the cache keep their absolute {@code t1}.
+	 */
+	public List<OlafFingerprint> toFingerprints(String resource,double startTimeOffset,double numberOfSeconds){
 		if(Config.getBoolean(Key.OLAF_USE_CACHED_PRINTS)) {
 			String folder = Config.get(Key.OLAF_CACHE_FOLDER);
 			folder = FileUtils.expandHomeDir(folder);
@@ -325,8 +333,23 @@ public class OlafStrategy extends Strategy {
 			queryPath = query;
 			prints = toFingerprints(query);
 		}
-		
-		final OlafStorage db = getStorage();;
+		queryPrints(queryPath, prints, maxNumberOfResults, avoid, handler);
+	}
+
+	/**
+	 * Matches fingerprints that were already extracted, without reading audio.
+	 * Query times in the results come from {@code t1} of the prints, so callers
+	 * that pass a time slice should rebase {@code t1} to the start of that slice.
+	 *
+	 * @param queryPath Label reported as {@link QueryResult#queryPath}
+	 * @param prints Fingerprints to match; only {@code hash()} and {@code t1} are used
+	 * @param maxNumberOfResults Maximum number of results passed to the handler
+	 * @param avoid Resource identifiers to skip
+	 * @param handler Receives the results, best score first
+	 */
+	public void queryPrints(String queryPath, List<OlafFingerprint> prints, int maxNumberOfResults,
+			Set<Integer> avoid, QueryResultHandler handler) {
+		final OlafStorage db = getStorage();
 		
 		Map<Long,OlafFingerprint> printMap = new HashMap<>();
 		
