@@ -7,6 +7,7 @@ import be.panako.strategy.olaf.storage.OlafUnmatchedStorage;
 import be.panako.util.Config;
 import be.panako.util.Key;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -69,6 +70,42 @@ final class UnmatchedFingerprints {
 			return true;
 		} catch (RuntimeException e) {
 			LOG.log(Level.WARNING, "Could not store unmatched fingerprints for " + recordingId, e);
+			storage = null;
+			return false;
+		}
+	}
+
+	/**
+	 * Hot prints of one recording, ordered by {@code t1}. Empty when none are stored
+	 * or the storage is unavailable; the caller then falls back to audio.
+	 */
+	List<OlafFingerprint> readHot(String recordingId) {
+		if (recordingId == null || recordingId.trim().isEmpty()) return Collections.emptyList();
+		try {
+			OlafUnmatchedStorage target = open();
+			return target == null ? Collections.emptyList() : target.readHot(recordingId);
+		} catch (RuntimeException e) {
+			LOG.log(Level.WARNING, "Could not read unmatched fingerprints for " + recordingId, e);
+			storage = null;
+			return Collections.emptyList();
+		}
+	}
+
+	/**
+	 * Stores the hot prints that refine still could not recognize in the cold table.
+	 *
+	 * @return {@code true} when stored, or nothing was left to store
+	 */
+	boolean storeCold(String recordingId, List<OlafFingerprint> hot, List<MonitorHandler.MergedMatch> merged) {
+		try {
+			OlafUnmatchedStorage target = open();
+			if (target == null) return false;
+			List<OlafFingerprint> rest = UnmatchedGaps.uncovered(hot, UnmatchedGaps.covered(merged));
+			target.insertCold(recordingId, rest);
+			LOG.info("Unmatched after refine for " + recordingId + ": " + rest.size() + " of " + hot.size() + " fingerprints");
+			return true;
+		} catch (RuntimeException e) {
+			LOG.log(Level.WARNING, "Could not store cold unmatched fingerprints for " + recordingId, e);
 			storage = null;
 			return false;
 		}

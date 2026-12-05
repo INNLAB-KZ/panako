@@ -68,6 +68,21 @@ final class UnmatchedGaps {
 		return all;
 	}
 
+	/** Prints whose {@code t1} lies outside every covered interval: what is still unrecognized. */
+	static List<OlafFingerprint> uncovered(List<OlafFingerprint> prints, List<double[]> covered) {
+		double perBlock = secondsPerBlock();
+		List<OlafFingerprint> rest = new ArrayList<>();
+		for (OlafFingerprint p : prints) {
+			double t = p.t1 * perBlock;
+			boolean inside = false;
+			for (double[] c : covered) {
+				if (t >= c[0] && t <= c[1]) { inside = true; break; }
+			}
+			if (!inside) rest.add(p);
+		}
+		return rest;
+	}
+
 	static int secondsToBlocks(double seconds) {
 		return (int) Math.round(seconds / secondsPerBlock());
 	}

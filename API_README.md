@@ -807,7 +807,7 @@ without the audio.
 | `UNMATCHED_ENABLED` | `FALSE` | Store unmatched fingerprints |
 | `UNMATCHED_CLICKHOUSE_URL` | empty | JDBC URL of the server that holds the tables; empty disables the feature |
 | `UNMATCHED_MIN_GAP_SECONDS` | `10` | Shortest gap whose fingerprints are stored |
-| `REFINE_SOURCE` | `AUDIO` | Reserved for refine workers; only `AUDIO` is implemented |
+| `REFINE_SOURCE` | `AUDIO` | Refine workers: `AUDIO` always downloads the recording; `AUTO` scans stored gap fingerprints and downloads only when none are stored |
 
 Create the tables once, by hand, with `resources/sql/unmatched_tables.sql`, on the server
 `UNMATCHED_CLICKHOUSE_URL` points to. They are plain `MergeTree` tables and are not
@@ -815,8 +815,8 @@ replicated, so every worker must use the same server. Workers never create these
 the tables are missing, nothing is stored and the worker logs a warning.
 
 - `olaf_unmatched_hot`: Stage-1 gaps, ordered by `(recording_id, t_abs)`, kept 3 days.
-- `olaf_unmatched_cold`: reserved for parts that refine also cannot recognize, ordered by
-  `hash`, kept 90 days.
+- `olaf_unmatched_cold`: parts that refine also could not recognize, ordered by `hash`,
+  kept 90 days.
 
 `t_abs` is the absolute OLAF block in the recording: `OLAF_STEP_SIZE / OLAF_SAMPLE_RATE`
 seconds per block, which is 8 ms with the defaults.
@@ -829,6 +829,23 @@ tables, or no `recording_id`); recognition of the recording is not affected. One
 made per recording, with `insert_deduplication_token` = `<recording_id>:hot`, so a
 retried task does not add rows. A second request with the same `recording_id` within the
 deduplication window keeps the first gaps.
+
+With `REFINE_SOURCE=AUTO` (and the feature on), a refine worker first reads the hot
+fingerprints of the `recording_id`:
+
+- **Found:** no download. The worker scans the requested `segments` (or every stored
+  fingerprint when there are none) with `MONITOR_STEP_SIZE`/`MONITOR_OVERLAP` windows.
+  The response has `"source":"fingerprints"` and an empty `waveform`. The second pass and
+  boundary refinement need audio and are skipped. `duration_seconds` is the time of the last
+  stored fingerprint or segment end, because the length of the recording is not known.
+  Stored fingerprints outside every recognized occurrence, including those outside the
+  requested segments, are written to the cold table. `"unmatched_cold_stored"` reports
+  whether that worked.
+- **Not found** (nothing stored, expired, or ClickHouse unavailable): the old audio path,
+  with `"source":"audio"`. Without `audio_url` this is the usual `Missing 'audio_url'` error.
+  Nothing is written to the cold table.
+
+Keep sending `audio_url` in refine requests: it is the fallback.
 
 ### `panako-store-requests` — store by URL
 

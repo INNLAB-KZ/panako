@@ -32,6 +32,10 @@ x-common-env: &common-env
   AUDIO_ORIGIN_FALLBACK_TO_CDN: "true"
   API_KEY: ${API_KEY:?set API_KEY}
   SERVER_PORT: "8080"
+  # Unmatched fingerprints (API_README.md). Off unless the host .env enables them;
+  # the URL must point at ch01 on Main, the only server with the tables.
+  UNMATCHED_ENABLED: ${UNMATCHED_ENABLED:-FALSE}
+  UNMATCHED_CLICKHOUSE_URL: ${UNMATCHED_CLICKHOUSE_URL:-}
   KAFKA_ENABLED: "FALSE"
   KAFKA_MODE: MONITOR
   REDIS_ENABLED: "true"
@@ -79,6 +83,7 @@ services:
     environment:
       <<: *common-env
       PANAKO_WORKER_MODE: refine
+      REFINE_SOURCE: ${REFINE_SOURCE:-AUDIO}
       MONITOR_STEP_SIZE: "30"
       MONITOR_OVERLAP: "10"
     deploy:

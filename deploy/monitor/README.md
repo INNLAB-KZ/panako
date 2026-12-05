@@ -36,6 +36,21 @@ container limit.
 
 Totals: 20 stage1-priority, 10 stage1, 22 refine, all on Redis 10.0.0.2.
 
+## Unmatched fingerprints
+
+Off by default. To enable on a host, add to its `.env`:
+
+```bash
+UNMATCHED_ENABLED=TRUE
+UNMATCHED_CLICKHOUSE_URL=jdbc:ch://10.0.1.2:8123/default?user=...&password=...
+REFINE_SOURCE=AUTO   # refine services only; AUDIO keeps the old behaviour
+```
+
+The tables exist only on ch01 (Main, `resources/sql/unmatched_tables.sql`), so the URL
+always points at 10.0.1.2, also on hosts whose `OLAF_CLICKHOUSE_URL` is a replica. A host
+without a route to 10.0.1.2 (46.224.159.198) must keep the feature off: its Stage-1
+responses would report `unmatched_stored:false`, and refine would fall back to audio.
+
 ## Operations
 
 ```bash

@@ -3,6 +3,7 @@ package be.panako.http;
 import be.panako.strategy.QueryResult;
 import be.panako.strategy.QueryResultHandler;
 import be.panako.strategy.Strategy;
+import be.panako.strategy.olaf.OlafFingerprint;
 import be.panako.strategy.olaf.storage.OlafStorageClickHouse;
 import be.panako.strategy.panako.storage.PanakoStorageClickHouse;
 import be.panako.util.Config;
@@ -101,8 +102,13 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final RedisTaskDispatcher dispatcher;
 
 	private final MatchValidator validator = new MatchValidator();
-	/** Stores unrecognized gaps of full Stage-1 scans; {@code null} when disabled or in refine mode. */
+	/**
+	 * Unmatched fingerprints: Stage-1 stores gaps of full scans; refine with
+	 * {@code REFINE_SOURCE=AUTO} reads them. {@code null} when not used by this worker.
+	 */
 	private final UnmatchedFingerprints unmatched;
+	/** Refine scans stored gap fingerprints first and downloads audio only when none are stored. */
+	private final boolean refineFromPrints;
 	/** match_percentage threshold above which the upload is treated as a duplicate of an already-indexed track. */
 	private static final double CONTENT_DUP_MATCH_PERCENTAGE = 0.99;
 
@@ -115,12 +121,22 @@ public class PanakoRedisStreamWorker implements Runnable {
 
 	public PanakoRedisStreamWorker(Strategy strategy, ReentrantLock writeLock,
 								   int maxUploadSizeMB, String workerMode) {
+		this(strategy, writeLock, maxUploadSizeMB, workerMode, null);
+	}
+
+	/** @param unmatchedOverride used instead of the configured unmatched storage when not {@code null} (tests) */
+	PanakoRedisStreamWorker(Strategy strategy, ReentrantLock writeLock, int maxUploadSizeMB, String workerMode,
+							UnmatchedFingerprints unmatchedOverride) {
 		this.strategy = strategy;
 		this.writeLock = writeLock;
 		this.maxBytes = (long) maxUploadSizeMB * 1024L * 1024L;
 		this.workerMode = workerMode == null ? MODE_STAGE1 : workerMode.toLowerCase();
-		this.unmatched = this.workerMode.equals(MODE_STAGE1) && UnmatchedFingerprints.enabledInConfig()
-				? UnmatchedFingerprints.fromConfig() : null;
+		this.refineFromPrints = this.workerMode.equals(MODE_REFINE)
+				&& "AUTO".equalsIgnoreCase(Config.get(Key.REFINE_SOURCE).trim())
+				&& UnmatchedFingerprints.enabledInConfig();
+		this.unmatched = (this.workerMode.equals(MODE_STAGE1) && UnmatchedFingerprints.enabledInConfig())
+				|| refineFromPrints
+				? (unmatchedOverride != null ? unmatchedOverride : UnmatchedFingerprints.fromConfig()) : null;
 
 		String mode = Config.get(Key.KAFKA_MODE).toUpperCase();
 		if (this.workerMode.equals(MODE_REFINE)) {
@@ -457,6 +473,16 @@ public class PanakoRedisStreamWorker implements Runnable {
 		String audioUrl = extractJsonString(body, "audio_url");
 		String recordingId = extractJsonString(body, "recording_id");
 		if (recordingId == null) recordingId = key;
+		List<int[]> segments = extractSegments(body);
+
+		if (refineFromPrints) {
+			List<OlafFingerprint> hot = unmatched.readHot(recordingId);
+			if (!hot.isEmpty()) {
+				handleRefineFromPrints(recordingId, segments, hot);
+				return;
+			}
+			LOG.info("No stored fingerprints for " + recordingId + "; refining from audio");
+		}
 
 		if (audioUrl == null || audioUrl.isEmpty()) {
 			sendError(monitorResultStream, recordingId, "Missing 'audio_url'");
@@ -470,8 +496,6 @@ public class PanakoRedisStreamWorker implements Runnable {
 		if (filename == null || filename.isEmpty()) {
 			filename = "audio.mp3";
 		}
-
-		List<int[]> segments = extractSegments(body);
 
 		Path audioFile = null;
 		try {
@@ -535,6 +559,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 			}
 			String json = "{\"recording_id\":\"" + HttpUtil.escapeJson(recordingId != null ? recordingId : "") + "\"," +
 					"\"duration_seconds\":" + HttpUtil.formatOneDecimal(totalDuration) + "," +
+					(refineFromPrints ? "\"source\":\"audio\"," : "") +
 					unmatchedField +
 					monitorJson.substring(1);
 
@@ -548,6 +573,50 @@ public class PanakoRedisStreamWorker implements Runnable {
 			if (audioFile != null) {
 				try { Files.deleteIfExists(audioFile); } catch (IOException ignored) {}
 			}
+		}
+	}
+
+	/**
+	 * Refine from the gap fingerprints Stage-1 stored: no download and no waveform.
+	 * Scans the requested segments (or every stored print) with the configured
+	 * windows, then stores what is still unrecognized in the cold table. The second
+	 * pass and boundary refinement need audio and are skipped here. Without audio the
+	 * recording length is not known, so {@code duration_seconds} is the time of the
+	 * last stored print or segment end.
+	 */
+	private void handleRefineFromPrints(String recordingId, List<int[]> segments, List<OlafFingerprint> hot) {
+		try {
+			long startTime = System.currentTimeMillis();
+			FingerprintWindows windows = new FingerprintWindows(recordingId, hot);
+			int stepSize = Config.getInt(Key.MONITOR_STEP_SIZE);
+			int overlap = Config.getInt(Key.MONITOR_OVERLAP);
+			double duration = hot.get(hot.size() - 1).t1 * UnmatchedGaps.secondsPerBlock();
+			List<QueryResult> allResults = new ArrayList<>();
+			if (segments != null && !segments.isEmpty()) {
+				for (int[] seg : segments) {
+					if (seg[1] - seg[0] <= 0) continue;
+					duration = Math.max(duration, seg[1]);
+					allResults.addAll(MonitorHandler.scanWindows(strategy, windows, seg[0], seg[1], stepSize, overlap));
+				}
+			} else {
+				allResults.addAll(MonitorHandler.scanWindows(strategy, windows, 0, duration, stepSize, overlap));
+			}
+			long processingTimeMs = System.currentTimeMillis() - startTime;
+
+			List<MonitorHandler.MergedMatch> merged = MonitorHandler.computeMergedMatches(strategy, allResults, null);
+			String monitorJson = MonitorHandler.buildResponseJson(merged, null, processingTimeMs);
+			boolean coldStored = unmatched.storeCold(recordingId, hot, merged);
+			String json = "{\"recording_id\":\"" + HttpUtil.escapeJson(recordingId) + "\"," +
+					"\"duration_seconds\":" + HttpUtil.formatOneDecimal(duration) + "," +
+					"\"source\":\"fingerprints\"," +
+					"\"unmatched_cold_stored\":" + coldStored + "," +
+					monitorJson.substring(1);
+			send(monitorResultStream, recordingId, json);
+			LOG.info("Redis refine from " + hot.size() + " stored fingerprints completed: " + recordingId
+					+ " in " + processingTimeMs + "ms");
+		} catch (Exception e) {
+			LOG.log(Level.SEVERE, "Redis refine from stored fingerprints failed for " + recordingId, e);
+			sendError(monitorResultStream, recordingId, e.getMessage());
 		}
 	}
 
