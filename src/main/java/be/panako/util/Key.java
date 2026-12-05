@@ -524,6 +524,29 @@ public enum Key{
 	 */
 	PANAKO_CLICKHOUSE_URL("jdbc:ch://localhost:8123/default"),
 
+	/**
+	 * Store fingerprints of unrecognized parts of monitored recordings, so refine can
+	 * work without audio and new catalog tracks can be matched later.
+	 */
+	UNMATCHED_ENABLED("FALSE"),
+
+	/**
+	 * ClickHouse JDBC URL that holds {@code olaf_unmatched_hot} and
+	 * {@code olaf_unmatched_cold}. These tables live on one server only and are not
+	 * replicated, so point every worker at that server. Empty disables the feature.
+	 */
+	UNMATCHED_CLICKHOUSE_URL(""),
+
+	/** Shortest unrecognized gap, in seconds, whose fingerprints are stored. */
+	UNMATCHED_MIN_GAP_SECONDS(10),
+
+	/**
+	 * Where refine workers read the recording: {@code AUDIO} always downloads it;
+	 * {@code AUTO} uses stored unmatched fingerprints and falls back to audio when
+	 * none are stored.
+	 */
+	REFINE_SOURCE("AUDIO"),
+
 
 	///////////////////Kafka config
 

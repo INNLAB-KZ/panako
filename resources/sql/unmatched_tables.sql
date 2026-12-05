@@ -1,0 +1,37 @@
+-- Fingerprints of unrecognized parts of monitored recordings.
+--
+-- Apply once, by hand, on the ClickHouse server that UNMATCHED_CLICKHOUSE_URL points to
+-- (production: ch01 on Main). Workers never create these tables, so a worker connected
+-- to a replica cannot create a local copy by mistake. Plain MergeTree on purpose: the
+-- tables are not replicated. If the database uses the Replicated engine, create a
+-- separate Atomic database for them first.
+--
+-- t_abs is the absolute OLAF block index in the recording (OLAF_STEP_SIZE / OLAF_SAMPLE_RATE
+-- seconds per block, 8 ms with the defaults).
+--
+-- non_replicated_deduplication_window lets a retried insert with the same
+-- insert_deduplication_token be skipped, so at-least-once delivery cannot double rows.
+
+-- Stage-1 writes every gap here; refine reads it by recording.
+CREATE TABLE IF NOT EXISTS olaf_unmatched_hot (
+    recording_id String,
+    t_abs        Int32,
+    hash         Int64,
+    created_at   Date DEFAULT today()
+) ENGINE = MergeTree
+PARTITION BY created_at
+ORDER BY (recording_id, t_abs)
+TTL created_at + INTERVAL 3 DAY
+SETTINGS non_replicated_deduplication_window = 10000;
+
+-- Refine writes what it could not recognize either; new catalog tracks are matched against it.
+CREATE TABLE IF NOT EXISTS olaf_unmatched_cold (
+    hash         Int64,
+    recording_id String,
+    t_abs        Int32,
+    created_at   Date DEFAULT today()
+) ENGINE = MergeTree
+PARTITION BY created_at
+ORDER BY hash
+TTL created_at + INTERVAL 90 DAY
+SETTINGS non_replicated_deduplication_window = 10000;

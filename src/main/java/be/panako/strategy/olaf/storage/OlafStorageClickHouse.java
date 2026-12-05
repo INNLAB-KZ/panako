@@ -62,6 +62,11 @@ public class OlafStorageClickHouse implements OlafStorage {
 	}
 
 	private Connection getConnection() throws SQLException {
+		return DriverManager.getConnection(jdbcUrl, connectionProperties());
+	}
+
+	/** JDBC timeouts and socket settings shared by every OLAF ClickHouse connection. */
+	static Properties connectionProperties() {
 		Properties properties = new Properties();
 		// JDBC v2 defaults socket_timeout to zero (unbounded). Thread interruption
 		// does not unblock a stalled HTTP response body, pinning a worker forever.
@@ -75,7 +80,7 @@ public class OlafStorageClickHouse implements OlafStorage {
 		// Zero leaves sizing to the OS in the driver's Apache HTTP transport.
 		properties.setProperty("socket_rcvbuf", "0");
 		properties.setProperty("socket_sndbuf", "0");
-		return DriverManager.getConnection(jdbcUrl, properties);
+		return properties;
 	}
 
 	/** Open a connection with the same timeouts as storage queries. The caller closes it. */
