@@ -885,7 +885,8 @@ a monitor window and the `MONITOR_MIN_SCORE` / `MONITOR_MIN_PERCENTAGE` threshol
 ```
 
 `query_*` is the time in the recording and `match_*` is the time in the track. A track
-played twice in one recording gives two entries. Errors are
+played twice in one recording gives two entries. A track found nowhere publishes no
+message (only a log line), so every `ok` message has at least one match. Errors are
 `{"status":"error","resource_id":...,"error":"..."}`.
 
 Delivery is at least once, and a re-stored track can be backfilled again, so the consumer

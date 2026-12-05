@@ -640,6 +640,12 @@ public class PanakoRedisStreamWorker implements Runnable {
 					((be.panako.strategy.olaf.OlafStrategy) strategy).toFingerprints(trackFile.toAbsolutePath().toString());
 			List<BackfillMatcher.Occurrence> found = unmatched.backfill(prints);
 			long processingTimeMs = System.currentTimeMillis() - startTime;
+			if (found.isEmpty()) {
+				// Most new tracks are found nowhere; the consumer only needs the hits.
+				LOG.info("Redis backfill completed: " + responseKey + " found nowhere in "
+						+ processingTimeMs + "ms (not published)");
+				return;
+			}
 
 			StringBuilder json = new StringBuilder();
 			json.append("{\"status\":\"ok\"");

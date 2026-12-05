@@ -148,11 +148,20 @@ class PanakoRedisStreamWorkerBackfillTest {
 			Thread.sleep(300);
 			try (Jedis j = pool.getResource()) { assertEquals(1, j.xlen(BACKFILL_REQ)); }
 
+			// A track found nowhere publishes nothing: the next response is the error below.
+			Path other = directory.resolve("DEA000000002.wav");
+			run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=60:c=white:r=16000:s=999",
+					"-ac", "1", "-y", other.toString());
+			xadd(BACKFILL_REQ, "78", "{\"resource_id\":78,\"isrc\":\"DEA000000002\",\"filename\":\"DEA000000002.wav\","
+					+ "\"audio_url\":\"" + baseUrl + "DEA000000002.wav\"}");
+
 			// A request without audio names the track in its error.
 			xadd(BACKFILL_REQ, "77", "{\"resource_id\":77,\"isrc\":\"X\",\"filename\":\"x.wav\"}");
 			String error = await(BACKFILL_RESP, 2).get(1);
 			assertTrue(error.contains("\"status\":\"error\""), error);
 			assertTrue(error.contains("\"resource_id\":77"), error);
+			Thread.sleep(300);
+			try (Jedis j = pool.getResource()) { assertEquals(2, j.xlen(BACKFILL_RESP), "no message for the empty result"); }
 		} finally {
 			worker.stop();
 			thread.join(8000);
