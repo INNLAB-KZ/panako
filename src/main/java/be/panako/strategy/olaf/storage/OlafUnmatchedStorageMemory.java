@@ -49,7 +49,8 @@ public final class OlafUnmatchedStorageMemory implements OlafUnmatchedStorage {
 	}
 
 	@Override
-	public List<BatchHit> findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits) {
+	public void findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits, int spanBins,
+							  java.util.function.Consumer<List<BatchHit>> perTrack) {
 		Map<Long, List<BatchPrint>> byHash = new java.util.HashMap<>();
 		for (BatchPrint p : prints) byHash.computeIfAbsent(p.hash, h -> new ArrayList<>()).add(p);
 		Map<Long, Integer> coldCount = new java.util.HashMap<>();
@@ -66,11 +67,20 @@ public final class OlafUnmatchedStorageMemory implements OlafUnmatchedStorage {
 		});
 		Map<String, Integer> bins = new java.util.HashMap<>();
 		for (BatchHit h : hits) bins.merge(h.trackId + "|" + h.recordingId + "|" + Math.floorDiv(h.tAbs - h.t1, binBlocks), 1, Integer::sum);
-		Set<String> pairs = new HashSet<>();
-		bins.forEach((k, n) -> { if (n >= minHits) pairs.add(k.substring(0, k.lastIndexOf('|'))); });
-		List<BatchHit> kept = new ArrayList<>();
-		for (BatchHit h : hits) if (pairs.contains(h.trackId + "|" + h.recordingId)) kept.add(h);
-		return kept;
+		Set<String> near = new HashSet<>();
+		bins.forEach((k, n) -> {
+			if (n < minHits) return;
+			int cut = k.lastIndexOf('|');
+			long bin = Long.parseLong(k.substring(cut + 1));
+			for (long d = -spanBins; d <= spanBins; d++) near.add(k.substring(0, cut + 1) + (bin + d));
+		});
+		java.util.TreeMap<Long, List<BatchHit>> byTrack = new java.util.TreeMap<>();
+		for (BatchHit h : hits) {
+			if (near.contains(h.trackId + "|" + h.recordingId + "|" + Math.floorDiv(h.tAbs - h.t1, binBlocks))) {
+				byTrack.computeIfAbsent(h.trackId, t -> new ArrayList<>()).add(h);
+			}
+		}
+		byTrack.values().forEach(perTrack);
 	}
 
 	/** Cold prints of one recording, ordered by {@code t1}; empty when none are stored. */

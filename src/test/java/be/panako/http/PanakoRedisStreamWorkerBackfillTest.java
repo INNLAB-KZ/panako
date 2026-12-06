@@ -276,6 +276,45 @@ class PanakoRedisStreamWorkerBackfillTest {
 		}
 	}
 
+	@Test
+	void failedBatchSearchIsRetriedBeforeAnErrorIsPublished() throws Exception {
+		Path track = directory.resolve("DEA000000021.wav");
+		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=20:c=white:r=16000:s=21", "-ac", "1", "-y", track.toString());
+		OlafUnmatchedStorageMemory memory = new OlafUnmatchedStorageMemory();
+		be.panako.strategy.olaf.storage.OlafUnmatchedStorage failing = new be.panako.strategy.olaf.storage.OlafUnmatchedStorage() {
+			@Override public void insertHot(String r, List<be.panako.strategy.olaf.OlafFingerprint> p) { }
+			@Override public List<be.panako.strategy.olaf.OlafFingerprint> readHot(String r) { return List.of(); }
+			@Override public void insertCold(String r, List<be.panako.strategy.olaf.OlafFingerprint> p) { }
+			@Override public List<ColdHit> findCold(java.util.Collection<Long> h) { return List.of(); }
+			@Override public void findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits,
+												int spanBins, java.util.function.Consumer<List<BatchHit>> perTrack) {
+				throw new IllegalStateException("Read timed out");
+			}
+		};
+		Config.set(Key.BACKFILL_ROLE, "CONSUME");
+		Config.set(Key.BACKFILL_BATCH_SECONDS, "1");
+		xadd(BACKFILL_REQ, "21", "{\"resource_id\":21,\"isrc\":\"DEA000000021\",\"filename\":\"DEA000000021.wav\","
+				+ "\"audio_url\":\"" + baseUrl + "DEA000000021.wav\"}");
+		PanakoRedisStreamWorker worker = new PanakoRedisStreamWorker(new OlafStrategy(), new ReentrantLock(), 50,
+				"stage1", new UnmatchedFingerprints(() -> Optional.of(failing)));
+		Thread thread = new Thread(worker, "backfill-retry-worker");
+		thread.setDaemon(true);
+		thread.start();
+		try {
+			String error = await(BACKFILL_RESP, 1).get(0);
+			assertTrue(error.contains("\"status\":\"error\"") && error.contains("\"resource_id\":21"), error);
+			Thread.sleep(500);
+			try (Jedis j = pool.getResource()) {
+				assertEquals(3, j.xlen(BACKFILL_REQ), "original request plus two retries");
+				assertEquals(1, j.xlen(BACKFILL_RESP), "one error after the last attempt only");
+				assertEquals(0, j.xpending(BACKFILL_REQ, "panako-workers").getTotal());
+			}
+		} finally {
+			worker.stop();
+			thread.join(8000);
+		}
+	}
+
 	private static void xadd(String stream, String key, String value) {
 		try (Jedis j = pool.getResource()) {
 			j.xadd(stream, StreamEntryID.NEW_ENTRY, Map.of("key", key, "value", value));

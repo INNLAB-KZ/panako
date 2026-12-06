@@ -106,7 +106,7 @@ class OlafUnmatchedStorageClickHouseTest {
 
 		OlafUnmatchedStorageMemory memory = new OlafUnmatchedStorageMemory();
 		cold.forEach(memory::insertCold);
-		List<String> expected = keys(memory.findColdBatch(prints, 100, 250, 10));
+		List<String> expected = keys(collect(memory, prints));
 		assertFalse(expected.isEmpty());
 		assertTrue(expected.stream().noneMatch(k -> k.endsWith("|77")), "common hash is ignored");
 		assertTrue(expected.stream().noneMatch(k -> k.contains("|rec-3|")), "noise pair is dropped");
@@ -120,11 +120,24 @@ class OlafUnmatchedStorageClickHouseTest {
 				}
 				OlafUnmatchedStorageClickHouse storage = new OlafUnmatchedStorageClickHouse(databaseUrl);
 				cold.forEach(storage::insertCold);
-				assertEquals(expected, keys(storage.findColdBatch(prints, 100, 250, 10)));
+				assertEquals(expected, keys(collect(storage, prints)));
 			} finally {
 				ddl.execute("DROP DATABASE " + database);
 			}
 		}
+	}
+
+	private static List<OlafUnmatchedStorage.BatchHit> collect(OlafUnmatchedStorage storage,
+																List<OlafUnmatchedStorage.BatchPrint> prints) {
+		List<OlafUnmatchedStorage.BatchHit> all = new java.util.ArrayList<>();
+		List<Long> order = new java.util.ArrayList<>();
+		storage.findColdBatch(prints, 100, 250, 10, 3, hits -> {
+			order.add(hits.get(0).trackId);
+			assertTrue(hits.stream().allMatch(h -> h.trackId == hits.get(0).trackId), "one track per call");
+			all.addAll(hits);
+		});
+		assertEquals(order.stream().sorted().collect(Collectors.toList()), order, "tracks in ascending order");
+		return all;
 	}
 
 	private static List<OlafFingerprint> shifted(List<OlafFingerprint> track, int start, double keep, java.util.Random random) {

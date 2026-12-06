@@ -77,12 +77,16 @@ public interface OlafUnmatchedStorage {
 	}
 
 	/**
-	 * Cold hits of all tracks of a backfill batch in one search. Hashes with more than
-	 * {@code maxPerHash} cold prints are ignored. Only hits of (track, recording) pairs
-	 * that have at least {@code minHits} hits in one offset bin
-	 * ({@code floor((tAbs - t1) / binBlocks)}) are returned: other pairs cannot hold a play.
+	 * Cold hits of all tracks of a backfill batch in one search, handed to
+	 * {@code perTrack} one track at a time in ascending track order (tracks without
+	 * hits are skipped). Hashes with more than {@code maxPerHash} cold prints are
+	 * ignored. Offsets are binned as {@code floor((tAbs - t1) / binBlocks)}; only hits
+	 * within {@code spanBins} bins of a (track, recording) bin holding at least
+	 * {@code minHits} hits are returned. The matcher can only seed a play at such a
+	 * bin and only collects hits that close to it, so the rest cannot change a result.
 	 */
-	List<BatchHit> findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits);
+	void findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits, int spanBins,
+					   java.util.function.Consumer<List<BatchHit>> perTrack);
 
 	/**
 	 * The configured store, or empty when {@link Key#UNMATCHED_ENABLED} is false or

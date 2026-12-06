@@ -704,18 +704,23 @@ public class PanakoRedisStreamWorker implements Runnable {
 
 	/** One request of a backfill batch. */
 	private static final class BackfillItem {
+		final Map<String, String> fields;
 		final String responseKey;
 		final Long resourceId;
 		final String isrc;
 		final String filename;
 
-		BackfillItem(String responseKey, Long resourceId, String isrc, String filename) {
+		BackfillItem(Map<String, String> fields, String responseKey, Long resourceId, String isrc, String filename) {
+			this.fields = fields;
 			this.responseKey = responseKey;
 			this.resourceId = resourceId;
 			this.isrc = isrc;
 			this.filename = filename;
 		}
 	}
+
+	/** A failed batch search is retried this many times before the requests get an error. */
+	static final int BACKFILL_ATTEMPTS = 3;
 
 	/**
 	 * Collects backfill requests until {@code BACKFILL_BATCH_SECONDS} after the first
@@ -757,7 +762,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 			String body = fields.get("value") != null ? fields.get("value") : fields.getOrDefault("payload", "");
 			Long resourceId = extractJsonLong(body, "resource_id");
 			String responseKey = resourceId != null ? String.valueOf(resourceId) : fields.get("key");
-			BackfillItem item = new BackfillItem(responseKey, resourceId,
+			BackfillItem item = new BackfillItem(fields, responseKey, resourceId,
 					extractJsonString(body, "isrc"), extractJsonString(body, "filename"));
 			items.add(item);
 			try {
@@ -784,7 +789,25 @@ public class PanakoRedisStreamWorker implements Runnable {
 			}
 		} catch (Exception e) {
 			LOG.log(Level.SEVERE, "Redis backfill batch of " + tracks.size() + " failed", e);
-			for (Long index : tracks.keySet()) sendBackfillError(items.get(index.intValue()).responseKey, e.getMessage());
+			// A failed search says nothing about the tracks: queue them again, and only
+			// report an error once the attempts are used up.
+			for (Long index : tracks.keySet()) {
+				BackfillItem item = items.get(index.intValue());
+				int attempt = 1;
+				try { attempt = Integer.parseInt(item.fields.getOrDefault("attempt", "1")); } catch (NumberFormatException ignored) {}
+				if (attempt >= BACKFILL_ATTEMPTS) {
+					sendBackfillError(item.responseKey, e.getMessage());
+					continue;
+				}
+				try (Jedis jedis = pool.getResource()) {
+					Map<String, String> retry = new HashMap<>(item.fields);
+					retry.put("attempt", String.valueOf(attempt + 1));
+					jedis.xadd(stream, XAddParams.xAddParams().maxLen(100000).approximateTrimming(), retry);
+				} catch (Exception requeue) {
+					LOG.log(Level.WARNING, "Could not queue backfill request " + item.responseKey + " again", requeue);
+					sendBackfillError(item.responseKey, e.getMessage());
+				}
+			}
 		} finally {
 			if (entries.size() > 1) {
 				try (Jedis jedis = pool.getResource()) {

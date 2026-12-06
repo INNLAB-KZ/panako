@@ -87,31 +87,34 @@ final class BackfillMatcher {
 			trackLength.put(track, blocks);
 		});
 
+		int bin = UnmatchedGaps.secondsToBlocks(2.0);
+		int spanBins = 1;
+		for (int blocks : trackLength.values()) spanBins = Math.max(spanBins, tolerance(blocks, bin) / bin + 2);
 		long started = System.currentTimeMillis();
-		List<OlafUnmatchedStorage.BatchHit> hits = storage.findColdBatch(prints,
-				Config.getInt(Key.BACKFILL_MAX_HITS_PER_HASH), UnmatchedGaps.secondsToBlocks(2.0),
-				Config.getInt(Key.OLAF_MIN_HITS_UNFILTERED));
-
-		Map<Long, Map<String, List<OlafMatch>>> byTrack = new TreeMap<>();
-		for (OlafUnmatchedStorage.BatchHit hit : hits) {
-			OlafMatch m = new OlafMatch();
-			m.queryTime = hit.tAbs;
-			m.matchTime = hit.t1;
-			m.matchedNearHash = hit.hash;
-			byTrack.computeIfAbsent(hit.trackId, t -> new TreeMap<>())
-					.computeIfAbsent(hit.recordingId, r -> new ArrayList<>()).add(m);
-		}
+		long[] hitCount = {0};
 		Map<Long, List<Occurrence>> result = new TreeMap<>();
-		byTrack.forEach((track, byRecording) -> {
-			List<Occurrence> occurrences = new ArrayList<>();
-			byRecording.forEach((recordingId, list) ->
-					occurrences.addAll(matchRecording(recordingId, list, trackLength.get(track))));
-			occurrences.sort(java.util.Comparator.comparing((Occurrence o) -> o.recordingId)
-					.thenComparingDouble(o -> o.queryStart));
-			if (!occurrences.isEmpty()) result.put(track, occurrences);
-		});
+		storage.findColdBatch(prints, Config.getInt(Key.BACKFILL_MAX_HITS_PER_HASH), bin,
+				Config.getInt(Key.OLAF_MIN_HITS_UNFILTERED), spanBins, trackHits -> {
+					hitCount[0] += trackHits.size();
+					long track = trackHits.get(0).trackId;
+					Map<String, List<OlafMatch>> byRecording = new TreeMap<>();
+					for (OlafUnmatchedStorage.BatchHit hit : trackHits) {
+						OlafMatch m = new OlafMatch();
+						m.queryTime = hit.tAbs;
+						m.matchTime = hit.t1;
+						m.matchedNearHash = hit.hash;
+						byRecording.computeIfAbsent(hit.recordingId, r -> new ArrayList<>()).add(m);
+					}
+					List<Occurrence> occurrences = new ArrayList<>();
+					byRecording.forEach((recordingId, list) ->
+							occurrences.addAll(matchRecording(recordingId, list, trackLength.get(track))));
+					occurrences.sort(java.util.Comparator.comparing((Occurrence o) -> o.recordingId)
+							.thenComparingDouble(o -> o.queryStart));
+					if (!occurrences.isEmpty()) result.put(track, occurrences);
+				});
+		long[] hitsTotal = hitCount;
 		LOG.info("Backfill batch: " + tracks.size() + " tracks, " + prints.size() + " lookups, "
-				+ hits.size() + " candidate hits, " + result.size() + " tracks found, "
+				+ hitsTotal[0] + " candidate hits, " + result.size() + " tracks found, "
 				+ (System.currentTimeMillis() - started) + "ms");
 		return result;
 	}
@@ -131,9 +134,7 @@ final class BackfillMatcher {
 	 */
 	private static List<Occurrence> matchRecording(String recordingId, List<OlafMatch> hits, int trackBlocks) {
 		int bin = UnmatchedGaps.secondsToBlocks(2.0);
-		double maxStretch = Math.max(Config.getFloat(Key.OLAF_MAX_TIME_FACTOR) - 1.0,
-				1.0 - Config.getFloat(Key.OLAF_MIN_TIME_FACTOR));
-		int tolerance = Math.max(bin, (int) Math.ceil(trackBlocks * maxStretch));
+		int tolerance = tolerance(trackBlocks, bin);
 		int minUnfiltered = Config.getInt(Key.OLAF_MIN_HITS_UNFILTERED);
 
 		List<Occurrence> found = new ArrayList<>();
@@ -190,6 +191,13 @@ final class BackfillMatcher {
 			if (!covered) kept.add(o);
 		}
 		return kept;
+	}
+
+	/** Widest offset distance from a seed bin centre at which the matcher still takes hits. */
+	private static int tolerance(int trackBlocks, int bin) {
+		double maxStretch = Math.max(Config.getFloat(Key.OLAF_MAX_TIME_FACTOR) - 1.0,
+				1.0 - Config.getFloat(Key.OLAF_MIN_TIME_FACTOR));
+		return Math.max(bin, (int) Math.ceil(trackBlocks * maxStretch));
 	}
 
 	private static int offset(OlafMatch m) {
