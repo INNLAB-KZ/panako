@@ -856,9 +856,15 @@ is, in recordings where it played before it was in the catalog.
 | Variable | Default | Description |
 |---|---|---|
 | `BACKFILL_ENABLED` | `FALSE` | Publish a backfill request after each store and consume backfill requests |
+| `BACKFILL_ROLE` | `BOTH` | `BOTH`: publish and consume. `PUBLISH`: only publish after store. `CONSUME`: only consume backfill requests and read no other stream |
 | `BACKFILL_REQUEST_STREAM` | `panako.backfill.request` | Request stream |
 | `BACKFILL_RESPONSE_STREAM` | `panako.backfill.response` | Result stream |
 | `BACKFILL_MAX_HITS_PER_HASH` | `1000` | Cold hits of a more common hash are ignored as noise |
+
+A backfill search grows with the cold table and can take tens of seconds. In production the
+store worker runs with `BACKFILL_ROLE=PUBLISH` and a separate container with
+`BACKFILL_ROLE=CONSUME` (same image, `KAFKA_MODE=STORE`, same unmatched storage) handles the
+searches, so store requests never wait behind a backfill.
 
 After a store with status `ok`, and after its result is published, the worker adds a request.
 `already_exists`, `already_indexed_match` and failed stores add none. A failure to publish

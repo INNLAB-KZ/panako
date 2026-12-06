@@ -554,6 +554,14 @@ public enum Key{
 	 */
 	BACKFILL_ENABLED("FALSE"),
 
+	/**
+	 * What a backfill-enabled worker does: {@code BOTH} publishes requests after store
+	 * and consumes them; {@code PUBLISH} only publishes (the store worker);
+	 * {@code CONSUME} only consumes and subscribes to no other stream, so a slow
+	 * backfill never delays store requests.
+	 */
+	BACKFILL_ROLE("BOTH"),
+
 	/** Redis stream of backfill requests ({@code resource_id}, {@code isrc}, {@code filename}, {@code audio_url}). */
 	BACKFILL_REQUEST_STREAM("panako.backfill.request"),
 

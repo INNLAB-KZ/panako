@@ -110,8 +110,12 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final UnmatchedFingerprints unmatched;
 	/** Refine scans stored gap fingerprints first and downloads audio only when none are stored. */
 	private final boolean refineFromPrints;
-	/** Publishes a backfill request after each new store and consumes the backfill stream. */
+	/** Backfill is configured for this worker (publish, consume, or both; see {@code BACKFILL_ROLE}). */
 	private final boolean backfillEnabled;
+	/** Publishes a backfill request after each new store. */
+	private final boolean backfillPublish;
+	/** Consumes the backfill request stream; a {@code CONSUME} worker reads nothing else. */
+	private final boolean backfillConsume;
 	private final String backfillRequestStream;
 	private final String backfillResponseStream;
 	/** match_percentage threshold above which the upload is treated as a duplicate of an already-indexed track. */
@@ -144,10 +148,13 @@ public class PanakoRedisStreamWorker implements Runnable {
 				&& (kafkaMode.equals("ALL") || kafkaMode.equals("STORE"))
 				&& Config.getBoolean(Key.BACKFILL_ENABLED)
 				&& UnmatchedFingerprints.enabledInConfig();
+		String backfillRole = Config.get(Key.BACKFILL_ROLE).trim().toUpperCase(Locale.ROOT);
+		this.backfillPublish = backfillEnabled && !backfillRole.equals("CONSUME");
+		this.backfillConsume = backfillEnabled && !backfillRole.equals("PUBLISH");
 		this.backfillRequestStream = backfillEnabled ? Config.get(Key.BACKFILL_REQUEST_STREAM) : "";
 		this.backfillResponseStream = backfillEnabled ? Config.get(Key.BACKFILL_RESPONSE_STREAM) : "";
 		this.unmatched = (this.workerMode.equals(MODE_STAGE1) && UnmatchedFingerprints.enabledInConfig())
-				|| refineFromPrints || backfillEnabled
+				|| refineFromPrints || backfillConsume
 				? (unmatchedOverride != null ? unmatchedOverride : UnmatchedFingerprints.fromConfig()) : null;
 
 		String mode = Config.get(Key.KAFKA_MODE).toUpperCase();
@@ -172,6 +179,9 @@ public class PanakoRedisStreamWorker implements Runnable {
 		List<String> streams = new ArrayList<>();
 		if (this.workerMode.equals(MODE_REFINE)) {
 			streams.add(monitorRequestStream);
+		} else if (backfillConsume && !backfillPublish) {
+			// Dedicated backfill worker: a slow cold search never holds up store requests.
+			streams.add(backfillRequestStream);
 		} else {
 			if (mode.equals("ALL") || mode.equals("STORE")) {
 				streams.add(storeRequestStream);
@@ -180,7 +190,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 				}
 			}
 			if (mode.equals("ALL") || mode.equals("MONITOR")) streams.add(monitorRequestStream);
-			if (backfillEnabled) streams.add(backfillRequestStream);
+			if (backfillConsume) streams.add(backfillRequestStream);
 		}
 		this.subscribedStreams = streams;
 
@@ -228,7 +238,11 @@ public class PanakoRedisStreamWorker implements Runnable {
 		try (Jedis jedis = pool.getResource()) {
 			for (String stream : subscribedStreams) {
 				try {
-					jedis.xgroupCreate(stream, groupId, StreamEntryID.XGROUP_LAST_ENTRY, true);
+					// Backfill requests are published by store workers, possibly before any
+					// consumer exists: start that group at the beginning so none are skipped.
+					StreamEntryID start = stream.equals(backfillRequestStream)
+							? new StreamEntryID(0, 0) : StreamEntryID.XGROUP_LAST_ENTRY;
+					jedis.xgroupCreate(stream, groupId, start, true);
 					LOG.info("Created Redis consumer group '" + groupId + "' on stream '" + stream + "'");
 				} catch (Exception e) {
 					if (e.getMessage() != null && e.getMessage().contains("BUSYGROUP")) {
@@ -320,7 +334,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 				handleMonitorRequest(key, body);
 			} else if (stream.equals(patchRequestStream)) {
 				handlePatchRequest(key, body);
-			} else if (backfillEnabled && stream.equals(backfillRequestStream)) {
+			} else if (backfillConsume && stream.equals(backfillRequestStream)) {
 				handleBackfillRequest(key, body);
 			} else {
 				LOG.warning("Unknown stream: " + stream);
@@ -330,7 +344,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 			String responseStream;
 			if (stream.equals(storeRequestStream)) responseStream = storeResultStream;
 			else if (stream.equals(patchRequestStream)) responseStream = patchResultStream;
-			else if (backfillEnabled && stream.equals(backfillRequestStream)) responseStream = backfillResponseStream;
+			else if (backfillConsume && stream.equals(backfillRequestStream)) responseStream = backfillResponseStream;
 			else responseStream = monitorResultStream;
 			try {
 				if (responseStream.equals(backfillResponseStream)) sendBackfillError(key, e.getMessage());
@@ -475,7 +489,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 			json.append("}");
 			send(storeResultStream, requestId, json.toString());
 			LOG.info("Redis store completed: " + filename + " in " + processingTimeMs + "ms");
-			if (backfillEnabled) publishBackfillRequest(identifier, isrc, filename, audioUrl);
+			if (backfillPublish) publishBackfillRequest(identifier, isrc, filename, audioUrl);
 
 		} catch (Exception e) {
 			LOG.log(Level.SEVERE, "Redis store failed for " + audioUrl, e);

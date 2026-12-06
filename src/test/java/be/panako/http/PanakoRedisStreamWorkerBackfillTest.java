@@ -86,6 +86,7 @@ class PanakoRedisStreamWorkerBackfillTest {
 		Config.set(Key.UNMATCHED_ENABLED, "TRUE");
 		Config.set(Key.UNMATCHED_CLICKHOUSE_URL, "jdbc:ch://127.0.0.1:1/unused");
 		Config.set(Key.BACKFILL_ENABLED, "TRUE");
+		Config.set(Key.BACKFILL_ROLE, "BOTH");
 		http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
 		http.createContext("/", exchange -> {
 			Path file = directory.resolve(exchange.getRequestURI().getPath().substring(1));
@@ -165,6 +166,59 @@ class PanakoRedisStreamWorkerBackfillTest {
 		} finally {
 			worker.stop();
 			thread.join(8000);
+		}
+	}
+
+	@Test
+	void dedicatedBackfillWorkerHandlesRequestsPublishedByStoreWorker() throws Exception {
+		Path track = directory.resolve("DEA000000003.wav");
+		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=60:c=white:r=16000:s=4243",
+				"-ac", "1", "-y", track.toString());
+		Path recording = directory.resolve("recording-split.wav");
+		run("ffmpeg", "-v", "error",
+				"-f", "lavfi", "-i", "anoisesrc=d=40:c=pink:r=16000:s=17",
+				"-i", track.toString(),
+				"-filter_complex", "[0][1]concat=n=2:v=0:a=1",
+				"-ac", "1", "-ar", "16000", "-y", recording.toString());
+		OlafUnmatchedStorageMemory storage = new OlafUnmatchedStorageMemory();
+		storage.insertCold("rec-B", new OlafStrategy().toFingerprints(recording.toString()));
+
+		Config.set(Key.BACKFILL_ROLE, "PUBLISH");
+		PanakoRedisStreamWorker storeWorker = new PanakoRedisStreamWorker(new OlafStrategy(), new ReentrantLock(), 50,
+				"stage1", new UnmatchedFingerprints(() -> Optional.of(storage)));
+		Thread storeThread = new Thread(storeWorker, "store-only-worker");
+		storeThread.setDaemon(true);
+		storeThread.start();
+		Thread backfillThread = null;
+		PanakoRedisStreamWorker backfillWorker = null;
+		try {
+			String store = "{\"audio_url\":\"" + baseUrl + "DEA000000003.wav\",\"filename\":\"DEA000000003.wav\","
+					+ "\"request_id\":\"req-9\"}";
+			xadd(STORE_REQ, "req-9", store);
+			assertTrue(await(STORE_RESP, 1).get(0).contains("\"status\":\"ok\""));
+			await(BACKFILL_REQ, 1);
+			// The store worker publishes but never consumes: no result yet.
+			Thread.sleep(1500);
+			try (Jedis j = pool.getResource()) { assertEquals(0, j.xlen(BACKFILL_RESP)); }
+
+			Config.set(Key.BACKFILL_ROLE, "CONSUME");
+			backfillWorker = new PanakoRedisStreamWorker(new OlafStrategy(), new ReentrantLock(), 50,
+					"stage1", new UnmatchedFingerprints(() -> Optional.of(storage)));
+			backfillThread = new Thread(backfillWorker, "backfill-only-worker");
+			backfillThread.setDaemon(true);
+			backfillThread.start();
+			String result = await(BACKFILL_RESP, 1).get(0);
+			assertTrue(result.contains("\"recording_id\":\"rec-B\""), result);
+			assertEquals(40, number(result, "query_start_seconds"), 2.0);
+
+			// The backfill-only worker does not take store requests.
+			xadd(STORE_REQ, "req-10", store.replace("req-9", "req-10"));
+			assertEquals(2, await(STORE_RESP, 2).size());
+		} finally {
+			storeWorker.stop();
+			if (backfillWorker != null) backfillWorker.stop();
+			storeThread.join(8000);
+			if (backfillThread != null) backfillThread.join(8000);
 		}
 	}
 
