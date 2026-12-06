@@ -859,12 +859,23 @@ is, in recordings where it played before it was in the catalog.
 | `BACKFILL_ROLE` | `BOTH` | `BOTH`: publish and consume. `PUBLISH`: only publish after store. `CONSUME`: only consume backfill requests and read no other stream |
 | `BACKFILL_REQUEST_STREAM` | `panako.backfill.request` | Request stream |
 | `BACKFILL_RESPONSE_STREAM` | `panako.backfill.response` | Result stream |
+| `BACKFILL_BATCH_SECONDS` | `900` | Collect requests this long after the first was published, then search once for all. `0`: one search per request |
+| `BACKFILL_BATCH_SIZE` | `50` | Search as soon as a batch holds this many requests |
 | `BACKFILL_MAX_HITS_PER_HASH` | `1000` | Cold hits of a more common hash are ignored as noise |
 
 A backfill search grows with the cold table and can take tens of seconds. In production the
 store worker runs with `BACKFILL_ROLE=PUBLISH` and a separate container with
 `BACKFILL_ROLE=CONSUME` (same image, `KAFKA_MODE=STORE`, same unmatched storage) handles the
 searches, so store requests never wait behind a backfill.
+
+Batches: a track's prints touch almost every part of the hash-ordered cold table, so
+one search reads about the same data whether it looks for one track or fifty. The
+worker therefore collects requests (`BACKFILL_BATCH_SECONDS`, `BACKFILL_BATCH_SIZE`)
+and searches cold once per batch: the batch prints go into `olaf_backfill_batch`,
+ClickHouse marks the common hashes and keeps only (track, recording) pairs with enough
+hits at one time offset, and only those hits are matched in Java. A result therefore
+arrives up to `BACKFILL_BATCH_SECONDS` after the store. Apply the `olaf_backfill_batch`
+statement of `resources/sql/unmatched_tables.sql` before enabling batches.
 
 After a store with status `ok`, and after its result is published, the worker adds a request.
 `already_exists`, `already_indexed_match` and failed stores add none. A failure to publish

@@ -61,44 +61,59 @@ final class BackfillMatcher {
 	 * @return Occurrences ordered by recording and start time
 	 */
 	static List<Occurrence> find(List<OlafFingerprint> trackPrints, OlafUnmatchedStorage storage) {
+		return findBatch(java.util.Collections.singletonMap(0L, trackPrints), storage)
+				.getOrDefault(0L, java.util.Collections.emptyList());
+	}
+
+	/**
+	 * Finds several new tracks with one cold search.
+	 *
+	 * @param tracks Fingerprints per track key, {@code t1} counted from the track start
+	 * @return Occurrences per track key, ordered by recording and start time; tracks
+	 *         found nowhere are absent
+	 */
+	static Map<Long, List<Occurrence>> findBatch(Map<Long, List<OlafFingerprint>> tracks, OlafUnmatchedStorage storage) {
 		int range = Config.getInt(Key.OLAF_QUERY_RANGE);
-		Map<Long, List<Integer>> trackTimesByHash = new HashMap<>();
-		for (OlafFingerprint p : trackPrints) {
-			long hash = p.hash();
-			for (int delta = -range; delta <= range; delta++) {
-				trackTimesByHash.computeIfAbsent(hash + delta, h -> new ArrayList<>(1)).add(p.t1);
+		List<OlafUnmatchedStorage.BatchPrint> prints = new ArrayList<>();
+		Map<Long, Integer> trackLength = new HashMap<>();
+		tracks.forEach((track, list) -> {
+			int blocks = 0;
+			for (OlafFingerprint p : list) {
+				blocks = Math.max(blocks, p.t1);
+				for (int delta = -range; delta <= range; delta++) {
+					prints.add(new OlafUnmatchedStorage.BatchPrint(track, p.hash() + delta, p.t1));
+				}
 			}
+			trackLength.put(track, blocks);
+		});
+
+		long started = System.currentTimeMillis();
+		List<OlafUnmatchedStorage.BatchHit> hits = storage.findColdBatch(prints,
+				Config.getInt(Key.BACKFILL_MAX_HITS_PER_HASH), UnmatchedGaps.secondsToBlocks(2.0),
+				Config.getInt(Key.OLAF_MIN_HITS_UNFILTERED));
+
+		Map<Long, Map<String, List<OlafMatch>>> byTrack = new TreeMap<>();
+		for (OlafUnmatchedStorage.BatchHit hit : hits) {
+			OlafMatch m = new OlafMatch();
+			m.queryTime = hit.tAbs;
+			m.matchTime = hit.t1;
+			m.matchedNearHash = hit.hash;
+			byTrack.computeIfAbsent(hit.trackId, t -> new TreeMap<>())
+					.computeIfAbsent(hit.recordingId, r -> new ArrayList<>()).add(m);
 		}
-
-		List<OlafUnmatchedStorage.ColdHit> coldHits = storage.findCold(trackTimesByHash.keySet());
-		int maxPerHash = Config.getInt(Key.BACKFILL_MAX_HITS_PER_HASH);
-		Map<Long, Integer> hitsPerHash = new HashMap<>();
-		for (OlafUnmatchedStorage.ColdHit hit : coldHits) hitsPerHash.merge(hit.hash, 1, Integer::sum);
-
-		Map<String, List<OlafMatch>> byRecording = new TreeMap<>();
-		int skipped = 0;
-		for (OlafUnmatchedStorage.ColdHit hit : coldHits) {
-			// Very common hashes (silence, tones) match everywhere and only add noise.
-			if (hitsPerHash.get(hit.hash) > maxPerHash) { skipped++; continue; }
-			for (int trackTime : trackTimesByHash.get(hit.hash)) {
-				OlafMatch m = new OlafMatch();
-				m.queryTime = hit.tAbs;
-				m.matchTime = trackTime;
-				m.matchedNearHash = hit.hash;
-				byRecording.computeIfAbsent(hit.recordingId, r -> new ArrayList<>()).add(m);
-			}
-		}
-		LOG.info("Backfill: " + trackPrints.size() + " track prints, " + coldHits.size() + " cold hits in "
-				+ byRecording.size() + " recordings, " + skipped + " hits of common hashes skipped");
-
-		List<Occurrence> occurrences = new ArrayList<>();
-		int trackBlocks = 0;
-		for (OlafFingerprint p : trackPrints) trackBlocks = Math.max(trackBlocks, p.t1);
-		final int trackLength = trackBlocks;
-		byRecording.forEach((recordingId, hits) -> occurrences.addAll(matchRecording(recordingId, hits, trackLength)));
-		occurrences.sort(java.util.Comparator.comparing((Occurrence o) -> o.recordingId)
-				.thenComparingDouble(o -> o.queryStart));
-		return occurrences;
+		Map<Long, List<Occurrence>> result = new TreeMap<>();
+		byTrack.forEach((track, byRecording) -> {
+			List<Occurrence> occurrences = new ArrayList<>();
+			byRecording.forEach((recordingId, list) ->
+					occurrences.addAll(matchRecording(recordingId, list, trackLength.get(track))));
+			occurrences.sort(java.util.Comparator.comparing((Occurrence o) -> o.recordingId)
+					.thenComparingDouble(o -> o.queryStart));
+			if (!occurrences.isEmpty()) result.put(track, occurrences);
+		});
+		LOG.info("Backfill batch: " + tracks.size() + " tracks, " + prints.size() + " lookups, "
+				+ hits.size() + " candidate hits, " + result.size() + " tracks found, "
+				+ (System.currentTimeMillis() - started) + "ms");
+		return result;
 	}
 
 	/**

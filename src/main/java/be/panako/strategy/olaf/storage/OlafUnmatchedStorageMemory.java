@@ -48,6 +48,31 @@ public final class OlafUnmatchedStorageMemory implements OlafUnmatchedStorage {
 		return hits;
 	}
 
+	@Override
+	public List<BatchHit> findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits) {
+		Map<Long, List<BatchPrint>> byHash = new java.util.HashMap<>();
+		for (BatchPrint p : prints) byHash.computeIfAbsent(p.hash, h -> new ArrayList<>()).add(p);
+		Map<Long, Integer> coldCount = new java.util.HashMap<>();
+		cold.forEach((recordingId, list) -> {
+			for (OlafFingerprint p : list) if (byHash.containsKey(p.hash())) coldCount.merge(p.hash(), 1, Integer::sum);
+		});
+		List<BatchHit> hits = new ArrayList<>();
+		cold.forEach((recordingId, list) -> {
+			for (OlafFingerprint c : list) {
+				List<BatchPrint> q = byHash.get(c.hash());
+				if (q == null || coldCount.get(c.hash()) > maxPerHash) continue;
+				for (BatchPrint b : q) hits.add(new BatchHit(b.trackId, recordingId, c.t1, b.t1, c.hash()));
+			}
+		});
+		Map<String, Integer> bins = new java.util.HashMap<>();
+		for (BatchHit h : hits) bins.merge(h.trackId + "|" + h.recordingId + "|" + Math.floorDiv(h.tAbs - h.t1, binBlocks), 1, Integer::sum);
+		Set<String> pairs = new HashSet<>();
+		bins.forEach((k, n) -> { if (n >= minHits) pairs.add(k.substring(0, k.lastIndexOf('|'))); });
+		List<BatchHit> kept = new ArrayList<>();
+		for (BatchHit h : hits) if (pairs.contains(h.trackId + "|" + h.recordingId)) kept.add(h);
+		return kept;
+	}
+
 	/** Cold prints of one recording, ordered by {@code t1}; empty when none are stored. */
 	public List<OlafFingerprint> readCold(String recordingId) {
 		return cold.getOrDefault(recordingId, Collections.emptyList());

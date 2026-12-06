@@ -87,6 +87,8 @@ class PanakoRedisStreamWorkerBackfillTest {
 		Config.set(Key.UNMATCHED_CLICKHOUSE_URL, "jdbc:ch://127.0.0.1:1/unused");
 		Config.set(Key.BACKFILL_ENABLED, "TRUE");
 		Config.set(Key.BACKFILL_ROLE, "BOTH");
+		Config.set(Key.BACKFILL_BATCH_SECONDS, "0");
+		Config.set(Key.BACKFILL_BATCH_SIZE, "50");
 		http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
 		http.createContext("/", exchange -> {
 			Path file = directory.resolve(exchange.getRequestURI().getPath().substring(1));
@@ -219,6 +221,58 @@ class PanakoRedisStreamWorkerBackfillTest {
 			if (backfillWorker != null) backfillWorker.stop();
 			storeThread.join(8000);
 			if (backfillThread != null) backfillThread.join(8000);
+		}
+	}
+
+	@Test
+	void batchWorkerAnswersEveryRequestOfABatchWithOneSearch() throws Exception {
+		Path a = directory.resolve("DEA000000011.wav");
+		Path b = directory.resolve("DEA000000012.wav");
+		Path absent = directory.resolve("DEA000000013.wav");
+		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=60:c=white:r=16000:s=111", "-ac", "1", "-y", a.toString());
+		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=60:c=white:r=16000:s=222", "-ac", "1", "-y", b.toString());
+		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=60:c=white:r=16000:s=333", "-ac", "1", "-y", absent.toString());
+		Path recording = directory.resolve("recording-batch.wav");
+		run("ffmpeg", "-v", "error",
+				"-f", "lavfi", "-i", "anoisesrc=d=30:c=pink:r=16000:s=27",
+				"-i", a.toString(),
+				"-f", "lavfi", "-i", "anoisesrc=d=20:c=brown:r=16000:s=29",
+				"-i", b.toString(),
+				"-filter_complex", "[0][1][2][3]concat=n=4:v=0:a=1",
+				"-ac", "1", "-ar", "16000", "-y", recording.toString());
+		OlafUnmatchedStorageMemory storage = new OlafUnmatchedStorageMemory();
+		storage.insertCold("rec-C", new OlafStrategy().toFingerprints(recording.toString()));
+
+		Config.set(Key.BACKFILL_ROLE, "CONSUME");
+		Config.set(Key.BACKFILL_BATCH_SECONDS, "4");
+		for (int i = 1; i <= 3; i++) {
+			String isrc = "DEA00000001" + i;
+			xadd(BACKFILL_REQ, String.valueOf(i), "{\"resource_id\":" + i + ",\"isrc\":\"" + isrc + "\",\"filename\":\""
+					+ isrc + ".wav\",\"audio_url\":\"" + baseUrl + isrc + ".wav\"}");
+		}
+		xadd(BACKFILL_REQ, "4", "{\"resource_id\":4,\"isrc\":\"X\",\"filename\":\"x.wav\"}");
+
+		PanakoRedisStreamWorker worker = new PanakoRedisStreamWorker(new OlafStrategy(), new ReentrantLock(), 50,
+				"stage1", new UnmatchedFingerprints(() -> Optional.of(storage)));
+		Thread thread = new Thread(worker, "backfill-batch-worker");
+		thread.setDaemon(true);
+		thread.start();
+		try {
+			List<String> results = await(BACKFILL_RESP, 3);
+			String all = String.join("\n", results);
+			assertTrue(all.contains("\"resource_id\":4") && all.contains("\"status\":\"error\""), all);
+			String foundA = results.stream().filter(r -> r.contains("\"resource_id\":1,")).findFirst().orElseThrow();
+			String foundB = results.stream().filter(r -> r.contains("\"resource_id\":2,")).findFirst().orElseThrow();
+			assertEquals(30, number(foundA, "query_start_seconds"), 2.0);
+			assertEquals(110, number(foundB, "query_start_seconds"), 2.0);
+			Thread.sleep(500);
+			try (Jedis j = pool.getResource()) {
+				assertEquals(3, j.xlen(BACKFILL_RESP), "the absent track publishes nothing");
+				assertEquals(0, j.xpending(BACKFILL_REQ, "panako-workers").getTotal(), "every batch entry is acknowledged");
+			}
+		} finally {
+			worker.stop();
+			thread.join(8000);
 		}
 	}
 

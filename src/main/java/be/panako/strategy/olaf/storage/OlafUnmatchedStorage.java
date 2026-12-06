@@ -46,6 +46,44 @@ public interface OlafUnmatchedStorage {
 	/** Every cold print whose hash is one of {@code hashes}, across all recordings. */
 	List<ColdHit> findCold(Collection<Long> hashes);
 
+	/** One print of a track in a backfill batch; the hash may already be shifted by the query range. */
+	final class BatchPrint {
+		public final long trackId;
+		public final long hash;
+		public final int t1;
+
+		public BatchPrint(long trackId, long hash, int t1) {
+			this.trackId = trackId;
+			this.hash = hash;
+			this.t1 = t1;
+		}
+	}
+
+	/** A cold print that shares its hash with a print of a batch track. */
+	final class BatchHit {
+		public final long trackId;
+		public final String recordingId;
+		public final int tAbs;
+		public final int t1;
+		public final long hash;
+
+		public BatchHit(long trackId, String recordingId, int tAbs, int t1, long hash) {
+			this.trackId = trackId;
+			this.recordingId = recordingId;
+			this.tAbs = tAbs;
+			this.t1 = t1;
+			this.hash = hash;
+		}
+	}
+
+	/**
+	 * Cold hits of all tracks of a backfill batch in one search. Hashes with more than
+	 * {@code maxPerHash} cold prints are ignored. Only hits of (track, recording) pairs
+	 * that have at least {@code minHits} hits in one offset bin
+	 * ({@code floor((tAbs - t1) / binBlocks)}) are returned: other pairs cannot hold a play.
+	 */
+	List<BatchHit> findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits);
+
 	/**
 	 * The configured store, or empty when {@link Key#UNMATCHED_ENABLED} is false or
 	 * {@link Key#UNMATCHED_CLICKHOUSE_URL} is empty.

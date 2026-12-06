@@ -35,3 +35,17 @@ PARTITION BY created_at
 ORDER BY hash
 TTL created_at + INTERVAL 90 DAY
 SETTINGS non_replicated_deduplication_window = 10000;
+
+-- Backfill uploads the prints of one batch of new tracks here and searches cold for
+-- all of them at once. Rows are only needed during the search; track_id = -1 marks
+-- hashes too common in cold to use. Short TTL, not replicated.
+CREATE TABLE IF NOT EXISTS olaf_backfill_batch (
+    batch_id     String,
+    track_id     Int64,
+    hash         Int64,
+    t1           Int32,
+    created_at   Date DEFAULT today()
+) ENGINE = MergeTree
+PARTITION BY created_at
+ORDER BY (batch_id, hash)
+TTL created_at + INTERVAL 1 DAY;

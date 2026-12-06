@@ -335,7 +335,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 			} else if (stream.equals(patchRequestStream)) {
 				handlePatchRequest(key, body);
 			} else if (backfillConsume && stream.equals(backfillRequestStream)) {
-				handleBackfillRequest(key, body);
+				if (Config.getInt(Key.BACKFILL_BATCH_SECONDS) > 0) handleBackfillBatch(stream, entry);
+				else handleBackfillRequest(key, body);
 			} else {
 				LOG.warning("Unknown stream: " + stream);
 			}
@@ -661,31 +662,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 				return;
 			}
 
-			StringBuilder json = new StringBuilder();
-			json.append("{\"status\":\"ok\"");
-			json.append(",\"resource_id\":").append(resourceId != null ? String.valueOf(resourceId) : "null");
-			json.append(",\"isrc\":").append(StoreFingerprintsHandler.jsonNullableString(isrc));
-			json.append(",\"filename\":").append(StoreFingerprintsHandler.jsonNullableString(filename));
-			json.append(",\"processing_time_ms\":").append(processingTimeMs);
-			json.append(",\"matches_count\":").append(found.size());
-			json.append(",\"matches\":[");
-			for (int i = 0; i < found.size(); i++) {
-				BackfillMatcher.Occurrence o = found.get(i);
-				if (i > 0) json.append(',');
-				json.append("{\"recording_id\":\"").append(HttpUtil.escapeJson(o.recordingId)).append("\"");
-				json.append(",\"query_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryStart));
-				json.append(",\"query_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryEnd));
-				json.append(",\"match_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refStart));
-				json.append(",\"match_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refEnd));
-				json.append(",\"score\":").append(o.score);
-				json.append(",\"match_percentage\":").append(String.format(Locale.ROOT, "%.3f", o.matchPercentage));
-				json.append(",\"time_factor\":").append(String.format(Locale.ROOT, "%.3f", o.timeFactor));
-				json.append('}');
-			}
-			json.append("]}");
-			send(backfillResponseStream, responseKey, json.toString());
-			LOG.info("Redis backfill completed: " + responseKey + " found in " + found.size()
-					+ " places in " + processingTimeMs + "ms");
+			publishBackfillResult(responseKey, resourceId, isrc, filename, found, processingTimeMs);
 		} catch (Exception e) {
 			LOG.log(Level.SEVERE, "Redis backfill failed for " + responseKey, e);
 			sendBackfillError(responseKey, e.getMessage());
@@ -693,6 +670,157 @@ public class PanakoRedisStreamWorker implements Runnable {
 			if (trackFile != null) {
 				try { Files.deleteIfExists(trackFile); } catch (IOException ignored) {}
 			}
+		}
+	}
+
+	private void publishBackfillResult(String responseKey, Long resourceId, String isrc, String filename,
+									   List<BackfillMatcher.Occurrence> found, long processingTimeMs) {
+		StringBuilder json = new StringBuilder();
+		json.append("{\"status\":\"ok\"");
+		json.append(",\"resource_id\":").append(resourceId != null ? String.valueOf(resourceId) : "null");
+		json.append(",\"isrc\":").append(StoreFingerprintsHandler.jsonNullableString(isrc));
+		json.append(",\"filename\":").append(StoreFingerprintsHandler.jsonNullableString(filename));
+		json.append(",\"processing_time_ms\":").append(processingTimeMs);
+		json.append(",\"matches_count\":").append(found.size());
+		json.append(",\"matches\":[");
+		for (int i = 0; i < found.size(); i++) {
+			BackfillMatcher.Occurrence o = found.get(i);
+			if (i > 0) json.append(',');
+			json.append("{\"recording_id\":\"").append(HttpUtil.escapeJson(o.recordingId)).append("\"");
+			json.append(",\"query_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryStart));
+			json.append(",\"query_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryEnd));
+			json.append(",\"match_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refStart));
+			json.append(",\"match_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refEnd));
+			json.append(",\"score\":").append(o.score);
+			json.append(",\"match_percentage\":").append(String.format(Locale.ROOT, "%.3f", o.matchPercentage));
+			json.append(",\"time_factor\":").append(String.format(Locale.ROOT, "%.3f", o.timeFactor));
+			json.append('}');
+		}
+		json.append("]}");
+		send(backfillResponseStream, responseKey, json.toString());
+		LOG.info("Redis backfill completed: " + responseKey + " found in " + found.size()
+				+ " places in " + processingTimeMs + "ms");
+	}
+
+	/** One request of a backfill batch. */
+	private static final class BackfillItem {
+		final String responseKey;
+		final Long resourceId;
+		final String isrc;
+		final String filename;
+
+		BackfillItem(String responseKey, Long resourceId, String isrc, String filename) {
+			this.responseKey = responseKey;
+			this.resourceId = resourceId;
+			this.isrc = isrc;
+			this.filename = filename;
+		}
+	}
+
+	/**
+	 * Collects backfill requests until {@code BACKFILL_BATCH_SECONDS} after the first
+	 * one was published, or until {@code BACKFILL_BATCH_SIZE} are collected, then
+	 * searches cold once for all tracks. One cold search reads about the same data
+	 * whatever the number of tracks, so a batch costs far less than a search per track.
+	 * The dispatcher acknowledges the first entry; the others are acknowledged here,
+	 * after the batch has been answered.
+	 */
+	private void handleBackfillBatch(String stream, StreamEntry first) {
+		int size = Math.max(1, Config.getInt(Key.BACKFILL_BATCH_SIZE));
+		long deadline = first.getID().getTime() + Config.getInt(Key.BACKFILL_BATCH_SECONDS) * 1000L;
+		List<StreamEntry> entries = new ArrayList<>();
+		entries.add(first);
+		long lastRenew = System.currentTimeMillis();
+		while (running && entries.size() < size && System.currentTimeMillis() < deadline) {
+			long block = Math.max(1, Math.min(5000, deadline - System.currentTimeMillis()));
+			try (Jedis jedis = pool.getResource()) {
+				List<Map.Entry<String, List<StreamEntry>>> read = jedis.xreadGroup(groupId, consumerName,
+						redis.clients.jedis.params.XReadGroupParams.xReadGroupParams()
+								.count(size - entries.size()).block((int) block),
+						Map.of(stream, StreamEntryID.UNRECEIVED_ENTRY));
+				if (read != null) for (Map.Entry<String, List<StreamEntry>> e : read) entries.addAll(e.getValue());
+				if (System.currentTimeMillis() - lastRenew > 60_000) {
+					renew(jedis, stream, entries);
+					lastRenew = System.currentTimeMillis();
+				}
+			} catch (Exception e) {
+				LOG.log(Level.WARNING, "Backfill batch read failed; searching what was collected", e);
+				break;
+			}
+		}
+
+		List<BackfillItem> items = new ArrayList<>();
+		java.util.Map<Long, List<OlafFingerprint>> tracks = new java.util.LinkedHashMap<>();
+		long started = System.currentTimeMillis();
+		for (StreamEntry entry : entries) {
+			Map<String, String> fields = entry.getFields();
+			String body = fields.get("value") != null ? fields.get("value") : fields.getOrDefault("payload", "");
+			Long resourceId = extractJsonLong(body, "resource_id");
+			String responseKey = resourceId != null ? String.valueOf(resourceId) : fields.get("key");
+			BackfillItem item = new BackfillItem(responseKey, resourceId,
+					extractJsonString(body, "isrc"), extractJsonString(body, "filename"));
+			items.add(item);
+			try {
+				tracks.put((long) (items.size() - 1), trackPrints(extractJsonString(body, "audio_url"), item.filename));
+			} catch (Exception e) {
+				sendBackfillError(responseKey, e.getMessage());
+			}
+		}
+		try {
+			try (Jedis jedis = pool.getResource()) { renew(jedis, stream, entries); }
+			java.util.Map<Long, List<BackfillMatcher.Occurrence>> found =
+					tracks.isEmpty() ? java.util.Collections.emptyMap() : unmatched.backfillBatch(tracks);
+			long processingTimeMs = System.currentTimeMillis() - started;
+			for (Long index : tracks.keySet()) {
+				BackfillItem item = items.get(index.intValue());
+				List<BackfillMatcher.Occurrence> occurrences = found.get(index);
+				if (occurrences == null || occurrences.isEmpty()) {
+					LOG.info("Redis backfill completed: " + item.responseKey + " found nowhere in batch of "
+							+ tracks.size() + " in " + processingTimeMs + "ms (not published)");
+				} else {
+					publishBackfillResult(item.responseKey, item.resourceId, item.isrc, item.filename,
+							occurrences, processingTimeMs);
+				}
+			}
+		} catch (Exception e) {
+			LOG.log(Level.SEVERE, "Redis backfill batch of " + tracks.size() + " failed", e);
+			for (Long index : tracks.keySet()) sendBackfillError(items.get(index.intValue()).responseKey, e.getMessage());
+		} finally {
+			if (entries.size() > 1) {
+				try (Jedis jedis = pool.getResource()) {
+					StreamEntryID[] ids = entries.subList(1, entries.size()).stream()
+							.map(StreamEntry::getID).toArray(StreamEntryID[]::new);
+					jedis.xack(stream, groupId, ids);
+				} catch (Exception e) {
+					LOG.log(Level.WARNING, "Could not acknowledge backfill batch entries", e);
+				}
+			}
+		}
+	}
+
+	/** Keeps the batch entries owned by this consumer so no reclaim takes them mid-batch. */
+	private void renew(Jedis jedis, String stream, List<StreamEntry> entries) {
+		StreamEntryID[] ids = entries.stream().map(StreamEntry::getID).toArray(StreamEntryID[]::new);
+		jedis.xclaimJustId(stream, groupId, consumerName, 0,
+				redis.clients.jedis.params.XClaimParams.xClaimParams(), ids);
+	}
+
+	/** Downloads a track and returns its prints; the temp file is always removed. */
+	private List<OlafFingerprint> trackPrints(String audioUrl, String filename) throws IOException {
+		if (audioUrl == null || audioUrl.isEmpty()) throw new IllegalArgumentException("Missing 'audio_url'");
+		if (!(strategy instanceof be.panako.strategy.olaf.OlafStrategy)) {
+			throw new IllegalStateException("Backfill requires the OLAF strategy");
+		}
+		Path trackFile = Files.createTempFile("panako_backfill_", "_" + (filename != null ? filename : "track"));
+		try {
+			try {
+				AudioDownloadRouter.download(audioUrl, trackFile, maxBytes);
+			} catch (IOException e) {
+				throw new IOException("Download failed: " + e.getMessage(), e);
+			}
+			return ((be.panako.strategy.olaf.OlafStrategy) strategy).toFingerprints(trackFile.toAbsolutePath().toString());
+		} finally {
+			Files.deleteIfExists(trackFile);
 		}
 	}
 

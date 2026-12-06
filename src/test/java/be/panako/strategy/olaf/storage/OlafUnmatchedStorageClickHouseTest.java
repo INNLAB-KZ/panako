@@ -71,6 +71,73 @@ class OlafUnmatchedStorageClickHouseTest {
 		}
 	}
 
+	@Test
+	void batchSearchReturnsTheSameHitsAsTheMemoryStore() throws Exception {
+		String url = System.getenv("UNMATCHED_CLICKHOUSE_TEST_URL");
+		assumeTrue(url != null && !url.isEmpty(), "UNMATCHED_CLICKHOUSE_TEST_URL not set");
+		assertTrue(url.matches("jdbc:ch://(localhost|127\\.0\\.0\\.1):[0-9]+(\\?.*)?"));
+		String database = "panako_unmatched_test_" + UUID.randomUUID().toString().replace("-", "");
+		String base = url.replaceAll("\\?.*", ""), query = url.substring(base.length());
+		String databaseUrl = base + "/" + database + query;
+
+		java.util.Random random = new java.util.Random(7);
+		List<OlafFingerprint> trackA = new java.util.ArrayList<>(), trackB = new java.util.ArrayList<>();
+		for (int i = 0; i < 400; i++) {
+			trackA.add(new OlafFingerprint(1_000_000L + random.nextInt(5_000_000), i * 3));
+			trackB.add(new OlafFingerprint(1_000_000L + random.nextInt(5_000_000), i * 3));
+		}
+		// rec-1 plays A from block 5000, rec-2 plays A twice and B once, rec-3 is noise only.
+		// Hash 77 is common: in every recording far more often than the limit.
+		java.util.Map<String, List<OlafFingerprint>> cold = new java.util.LinkedHashMap<>();
+		cold.put("rec-1", shifted(trackA, 5000, 0.7, random));
+		List<OlafFingerprint> two = new java.util.ArrayList<>(shifted(trackA, 2000, 0.6, random));
+		two.addAll(shifted(trackA, 40000, 0.5, random));
+		two.addAll(shifted(trackB, 90000, 0.8, random));
+		cold.put("rec-2", two);
+		cold.put("rec-3", new java.util.ArrayList<>());
+		for (List<OlafFingerprint> list : cold.values()) {
+			for (int i = 0; i < 3000; i++) list.add(new OlafFingerprint(1_000_000L + random.nextInt(5_000_000), random.nextInt(450000)));
+			for (int i = 0; i < 40; i++) list.add(new OlafFingerprint(77L, random.nextInt(450000)));
+		}
+		List<OlafUnmatchedStorage.BatchPrint> prints = new java.util.ArrayList<>();
+		for (OlafFingerprint p : trackA) for (int d = -2; d <= 2; d++) prints.add(new OlafUnmatchedStorage.BatchPrint(1, p.hash() + d, p.t1));
+		for (OlafFingerprint p : trackB) for (int d = -2; d <= 2; d++) prints.add(new OlafUnmatchedStorage.BatchPrint(2, p.hash() + d, p.t1));
+		prints.add(new OlafUnmatchedStorage.BatchPrint(1, 77L, 9));
+
+		OlafUnmatchedStorageMemory memory = new OlafUnmatchedStorageMemory();
+		cold.forEach(memory::insertCold);
+		List<String> expected = keys(memory.findColdBatch(prints, 100, 250, 10));
+		assertFalse(expected.isEmpty());
+		assertTrue(expected.stream().noneMatch(k -> k.endsWith("|77")), "common hash is ignored");
+		assertTrue(expected.stream().noneMatch(k -> k.contains("|rec-3|")), "noise pair is dropped");
+
+		try (Connection admin = DriverManager.getConnection(url); Statement ddl = admin.createStatement()) {
+			ddl.execute("CREATE DATABASE " + database);
+			try {
+				try (Connection connection = DriverManager.getConnection(databaseUrl);
+					 Statement statement = connection.createStatement()) {
+					for (String sql : schemaStatements()) statement.execute(sql);
+				}
+				OlafUnmatchedStorageClickHouse storage = new OlafUnmatchedStorageClickHouse(databaseUrl);
+				cold.forEach(storage::insertCold);
+				assertEquals(expected, keys(storage.findColdBatch(prints, 100, 250, 10)));
+			} finally {
+				ddl.execute("DROP DATABASE " + database);
+			}
+		}
+	}
+
+	private static List<OlafFingerprint> shifted(List<OlafFingerprint> track, int start, double keep, java.util.Random random) {
+		List<OlafFingerprint> out = new java.util.ArrayList<>();
+		for (OlafFingerprint p : track) if (random.nextDouble() < keep) out.add(new OlafFingerprint(p.hash(), p.t1 + start));
+		return out;
+	}
+
+	private static List<String> keys(List<OlafUnmatchedStorage.BatchHit> hits) {
+		return hits.stream().map(h -> h.trackId + "|" + h.recordingId + "|" + h.tAbs + "|" + h.t1 + "|" + h.hash)
+				.sorted().collect(Collectors.toList());
+	}
+
 	private static long count(Statement statement, String table) throws Exception {
 		try (ResultSet rs = statement.executeQuery("SELECT count() FROM " + table)) {
 			assertTrue(rs.next());

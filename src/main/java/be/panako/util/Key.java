@@ -568,6 +568,15 @@ public enum Key{
 	/** Redis stream of backfill results. */
 	BACKFILL_RESPONSE_STREAM("panako.backfill.response"),
 
+	/**
+	 * A backfill worker collects requests for up to this many seconds after the first
+	 * one was published, then searches cold once for all of them. 0 searches per request.
+	 */
+	BACKFILL_BATCH_SECONDS(900),
+
+	/** A batch is searched as soon as it holds this many requests. */
+	BACKFILL_BATCH_SIZE(50),
+
 	/** Cold hits of one hash above this count are ignored as noise (silence, tones). */
 	BACKFILL_MAX_HITS_PER_HASH(1000),
 

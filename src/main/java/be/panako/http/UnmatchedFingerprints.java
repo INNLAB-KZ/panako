@@ -115,6 +115,23 @@ final class UnmatchedFingerprints {
 	 * Searches the cold table for a newly added track. Unlike storing, a failure here
 	 * is thrown, so the caller can publish an error result.
 	 */
+	java.util.Map<Long, List<BackfillMatcher.Occurrence>> backfillBatch(java.util.Map<Long, List<OlafFingerprint>> tracks) {
+		OlafUnmatchedStorage target;
+		try {
+			target = open();
+		} catch (RuntimeException e) {
+			storage = null;
+			throw e;
+		}
+		if (target == null) throw new IllegalStateException("Unmatched fingerprint storage is not configured");
+		try {
+			return BackfillMatcher.findBatch(tracks, target);
+		} catch (RuntimeException e) {
+			storage = null;
+			throw e;
+		}
+	}
+
 	List<BackfillMatcher.Occurrence> backfill(List<OlafFingerprint> trackPrints) {
 		OlafUnmatchedStorage target;
 		try {

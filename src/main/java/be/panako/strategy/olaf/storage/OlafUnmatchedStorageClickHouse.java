@@ -33,6 +33,7 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 
 	static final String HOT_TABLE = "olaf_unmatched_hot";
 	static final String COLD_TABLE = "olaf_unmatched_cold";
+	static final String BATCH_TABLE = "olaf_backfill_batch";
 
 	private static OlafUnmatchedStorageClickHouse instance;
 
@@ -157,6 +158,90 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 			}
 		} catch (SQLException e) {
 			throw new IllegalStateException("Failed to search unmatched fingerprints", e);
+		}
+		return hits;
+	}
+
+	/**
+	 * One backfill batch in four statements, so the cold table is read three times per
+	 * batch instead of once per hash chunk per track: upload the batch prints, mark the
+	 * common hashes, find candidate (track, recording) pairs by offset bin in ClickHouse,
+	 * then fetch the hits of those pairs only.
+	 */
+	@Override
+	public List<BatchHit> findColdBatch(List<BatchPrint> prints, int maxPerHash, int binBlocks, int minHits) {
+		List<BatchHit> hits = new ArrayList<>();
+		if (prints.isEmpty()) return hits;
+		String batch = quote(java.util.UUID.randomUUID().toString());
+		String mine = "batch_id = " + batch + " AND track_id >= 0";
+		String common = "(SELECT hash FROM " + BATCH_TABLE + " WHERE batch_id = " + batch + " AND track_id = -1)";
+		try (Connection conn = getConnection()) {
+			try (PreparedStatement ps = conn.prepareStatement("INSERT INTO " + BATCH_TABLE
+					+ " (batch_id, track_id, hash, t1) SETTINGS async_insert = 0 VALUES (" + batch + ", ?, ?, ?)")) {
+				for (BatchPrint p : prints) {
+					ps.setLong(1, p.trackId);
+					ps.setLong(2, p.hash);
+					ps.setInt(3, p.t1);
+					ps.addBatch();
+				}
+				ps.executeBatch();
+			}
+			try (Statement stmt = conn.createStatement()) {
+				stmt.execute("INSERT INTO " + BATCH_TABLE + " (batch_id, track_id, hash, t1) SELECT " + batch
+						+ ", -1, hash, 0 FROM " + COLD_TABLE + " WHERE hash IN (SELECT hash FROM " + BATCH_TABLE
+						+ " WHERE " + mine + ") GROUP BY hash HAVING count() > " + maxPerHash
+						+ " SETTINGS async_insert = 0");
+
+				String coldRows = "SELECT recording_id, t_abs, hash FROM " + COLD_TABLE
+						+ " WHERE hash IN (SELECT hash FROM " + BATCH_TABLE + " WHERE %s) AND hash NOT IN " + common + "%s";
+				String batchRows = "SELECT track_id, hash, t1 FROM " + BATCH_TABLE + " WHERE %s";
+
+				java.util.Set<String> pairs = new java.util.HashSet<>();
+				java.util.Set<Long> tracks = new java.util.TreeSet<>();
+				java.util.Set<String> recordings = new java.util.TreeSet<>();
+				String candidates = "SELECT DISTINCT track_id, recording_id FROM (SELECT q.track_id AS track_id,"
+						+ " c.recording_id AS recording_id, floor((c.t_abs - q.t1) / " + binBlocks + ") AS ob"
+						+ " FROM (" + String.format(coldRows, mine, "") + ") AS c"
+						+ " INNER JOIN (" + String.format(batchRows, mine) + ") AS q ON c.hash = q.hash"
+						+ " GROUP BY track_id, recording_id, ob HAVING count() >= " + minHits + ")"
+						+ " SETTINGS max_bytes_before_external_group_by = 4000000000";
+				try (ResultSet rs = stmt.executeQuery(candidates)) {
+					while (rs.next()) {
+						long track = rs.getLong(1);
+						String recording = rs.getString(2);
+						pairs.add(track + "|" + recording);
+						tracks.add(track);
+						recordings.add(recording);
+					}
+				}
+				if (pairs.isEmpty()) return hits;
+
+				StringBuilder trackList = new StringBuilder();
+				for (long t : tracks) trackList.append(trackList.length() == 0 ? "" : ",").append(t);
+				String theirs = "batch_id = " + batch + " AND track_id IN (" + trackList + ")";
+				List<String> allRecordings = new ArrayList<>(recordings);
+				for (int i = 0; i < allRecordings.size(); i += 1000) {
+					StringBuilder recordingList = new StringBuilder();
+					for (String r : allRecordings.subList(i, Math.min(i + 1000, allRecordings.size()))) {
+						recordingList.append(recordingList.length() == 0 ? "" : ",").append(quote(r));
+					}
+					String sql = "SELECT q.track_id, c.recording_id, c.t_abs, q.t1, c.hash FROM ("
+							+ String.format(coldRows, theirs, " AND recording_id IN (" + recordingList + ")") + ") AS c"
+							+ " INNER JOIN (" + String.format(batchRows, theirs) + ") AS q ON c.hash = q.hash";
+					try (ResultSet rs = stmt.executeQuery(sql)) {
+						while (rs.next()) {
+							long track = rs.getLong(1);
+							String recording = rs.getString(2);
+							if (pairs.contains(track + "|" + recording)) {
+								hits.add(new BatchHit(track, recording, rs.getInt(3), rs.getInt(4), rs.getLong(5)));
+							}
+						}
+					}
+				}
+			}
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to search unmatched fingerprints in batch (is "
+					+ BATCH_TABLE + " created? see resources/sql/unmatched_tables.sql)", e);
 		}
 		return hits;
 	}
