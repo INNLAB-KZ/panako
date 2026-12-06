@@ -73,7 +73,7 @@ final class BackfillMatcher {
 	 *         found nowhere are absent
 	 */
 	static Map<Long, List<Occurrence>> findBatch(Map<Long, List<OlafFingerprint>> tracks, OlafUnmatchedStorage storage) {
-		int range = Config.getInt(Key.OLAF_QUERY_RANGE);
+		int range = Config.getInt(Key.BACKFILL_QUERY_RANGE);
 		List<OlafUnmatchedStorage.BatchPrint> prints = new ArrayList<>();
 		Map<Long, Integer> trackLength = new HashMap<>();
 		tracks.forEach((track, list) -> {

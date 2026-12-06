@@ -861,7 +861,8 @@ is, in recordings where it played before it was in the catalog.
 | `BACKFILL_RESPONSE_STREAM` | `panako.backfill.response` | Result stream |
 | `BACKFILL_BATCH_SECONDS` | `900` | Collect requests this long after the first was published, then search once for all. `0`: one search per request |
 | `BACKFILL_BATCH_SIZE` | `50` | Search as soon as a batch holds this many requests |
-| `BACKFILL_MAX_HITS_PER_HASH` | `1000` | Cold hits of a more common hash are ignored as noise |
+| `BACKFILL_QUERY_RANGE` | `1` | Neighbouring hashes searched per track print; each one multiplies the cold rows read |
+| `BACKFILL_MAX_HITS_PER_HASH` | `200` | Cold hits of a more common hash are ignored as noise |
 
 A backfill search grows with the cold table and can take tens of seconds. In production the
 store worker runs with `BACKFILL_ROLE=PUBLISH` and a separate container with

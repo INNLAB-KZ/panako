@@ -190,7 +190,11 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 				+ " GROUP BY tr, rec, ob HAVING count() >= " + minHits + ")";
 		String sql = "SELECT h.tr, h.rec, h.t_abs, h.t1, h.hash FROM (" + hits + ") AS h INNER JOIN (" + near + ") AS s"
 				+ " ON h.tr = s.tr AND h.rec = s.rec AND h.ob = s.ob ORDER BY h.tr"
-				+ " SETTINGS max_threads = " + BATCH_MAX_THREADS + ", max_execution_time = " + BATCH_TIMEOUT_SECONDS;
+				+ " SETTINGS max_threads = " + BATCH_MAX_THREADS + ", max_execution_time = " + BATCH_TIMEOUT_SECONDS
+				+ ", http_send_timeout = " + BATCH_TIMEOUT_SECONDS
+				+ ", max_memory_usage = " + BATCH_MAX_MEMORY_BYTES
+				+ ", max_bytes_before_external_group_by = " + BATCH_MAX_MEMORY_BYTES / 3
+				+ ", max_bytes_ratio_before_external_group_by = 0";
 		Properties properties = OlafStorageClickHouse.connectionProperties();
 		properties.setProperty("socket_timeout", String.valueOf((BATCH_TIMEOUT_SECONDS + 60) * 1000L));
 		try (Connection conn = DriverManager.getConnection(jdbcUrl, properties)) {
@@ -209,19 +213,22 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 						+ ", -1, hash, 0 FROM " + COLD_TABLE + " WHERE hash IN (SELECT hash FROM " + BATCH_TABLE
 						+ " WHERE " + mine + ") GROUP BY hash HAVING count() > " + maxPerHash
 						+ " SETTINGS async_insert = 0, max_threads = " + BATCH_MAX_THREADS);
+				// Read the whole result before matching: the server drops a connection that
+				// stops reading while a slow track is matched.
+				List<BatchHit> all = new ArrayList<>();
 				try (ResultSet rs = stmt.executeQuery(sql)) {
-					List<BatchHit> current = new ArrayList<>();
-					long track = Long.MIN_VALUE;
+					java.util.Map<String, String> names = new java.util.HashMap<>();
 					while (rs.next()) {
-						long t = rs.getLong(1);
-						if (t != track && !current.isEmpty()) {
-							perTrack.accept(current);
-							current = new ArrayList<>();
-						}
-						track = t;
-						current.add(new BatchHit(t, rs.getString(2), rs.getInt(3), rs.getInt(4), rs.getLong(5)));
+						String recording = names.computeIfAbsent(rs.getString(2), r -> r);
+						all.add(new BatchHit(rs.getLong(1), recording, rs.getInt(3), rs.getInt(4), rs.getLong(5)));
 					}
-					if (!current.isEmpty()) perTrack.accept(current);
+				}
+				int from = 0;
+				for (int i = 1; i <= all.size(); i++) {
+					if (i == all.size() || all.get(i).trackId != all.get(from).trackId) {
+						perTrack.accept(new ArrayList<>(all.subList(from, i)));
+						from = i;
+					}
 				}
 			}
 		} catch (SQLException e) {
@@ -233,6 +240,11 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 	/** Threads per batch query: the server also answers every monitor worker. */
 	static final int BATCH_MAX_THREADS = 16;
 	static final int BATCH_TIMEOUT_SECONDS = 1200;
+	/**
+	 * Memory cap for the batch query. ch01 allows 24 GiB for all queries and serves
+	 * every monitor worker; grouping spills to disk well below this cap.
+	 */
+	static final long BATCH_MAX_MEMORY_BYTES = 6_000_000_000L;
 
 	/** ClickHouse string literal; the token is built from a recording id, which is external input. */
 	static String quote(String value) {

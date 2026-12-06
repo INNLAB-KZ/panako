@@ -577,8 +577,15 @@ public enum Key{
 	/** A batch is searched as soon as it holds this many requests. */
 	BACKFILL_BATCH_SIZE(50),
 
+	/**
+	 * Neighbouring hashes searched per track print in backfill (OLAF_QUERY_RANGE for
+	 * backfill). Every neighbour multiplies the cold rows read; a whole track has
+	 * enough exact hits to be found without them.
+	 */
+	BACKFILL_QUERY_RANGE(1),
+
 	/** Cold hits of one hash above this count are ignored as noise (silence, tones). */
-	BACKFILL_MAX_HITS_PER_HASH(1000),
+	BACKFILL_MAX_HITS_PER_HASH(200),
 
 
 	///////////////////Kafka config
