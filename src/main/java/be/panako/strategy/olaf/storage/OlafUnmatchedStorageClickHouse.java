@@ -10,7 +10,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -100,6 +102,18 @@ public final class OlafUnmatchedStorageClickHouse implements OlafUnmatchedStorag
 			LOG.log(Level.WARNING, "Failed to store unmatched fingerprints (" + store + ") for " + recordingId, e);
 			throw new IllegalStateException("Failed to store unmatched fingerprints", e);
 		}
+	}
+
+	/** Recording ids that already have rows in cold. */
+	public Set<String> coldRecordingIds() {
+		Set<String> ids = new HashSet<>();
+		try (Connection conn = getConnection(); Statement stmt = conn.createStatement();
+			 ResultSet rs = stmt.executeQuery("SELECT DISTINCT recording_id FROM " + COLD_TABLE)) {
+			while (rs.next()) ids.add(rs.getString(1));
+		} catch (SQLException e) {
+			throw new IllegalStateException("Failed to list cold recordings", e);
+		}
+		return ids;
 	}
 
 	@Override

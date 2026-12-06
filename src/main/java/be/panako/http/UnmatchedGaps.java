@@ -60,13 +60,21 @@ final class UnmatchedGaps {
 	static List<OlafFingerprint> extract(OlafStrategy strategy, String filePath, List<double[]> gaps) {
 		List<OlafFingerprint> all = new ArrayList<>();
 		for (double[] gap : gaps) {
-			int offsetBlocks = secondsToBlocks(gap[0]);
-			for (OlafFingerprint p : strategy.toFingerprints(filePath, gap[0], gap[1] - gap[0])) {
-				all.add(new OlafFingerprint(p.hash(), p.t1 + offsetBlocks));
+			// Long gaps are decoded in pieces: one hour of dense audio can exceed the
+			// OLAF per-extraction print limit.
+			for (double start = gap[0]; start < gap[1]; start += MAX_EXTRACT_SECONDS) {
+				double length = Math.min(MAX_EXTRACT_SECONDS, gap[1] - start);
+				int offsetBlocks = secondsToBlocks(start);
+				for (OlafFingerprint p : strategy.toFingerprints(filePath, start, length)) {
+					all.add(new OlafFingerprint(p.hash(), p.t1 + offsetBlocks));
+				}
 			}
 		}
 		return all;
 	}
+
+	/** Longest piece of audio decoded at once by {@link #extract}. */
+	static final double MAX_EXTRACT_SECONDS = 600;
 
 	/** Prints whose {@code t1} lies outside every covered interval: what is still unrecognized. */
 	static List<OlafFingerprint> uncovered(List<OlafFingerprint> prints, List<double[]> covered) {
