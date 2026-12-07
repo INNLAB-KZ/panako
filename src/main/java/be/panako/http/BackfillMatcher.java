@@ -137,11 +137,27 @@ final class BackfillMatcher {
 		int tolerance = tolerance(trackBlocks, bin);
 		int minUnfiltered = Config.getInt(Key.OLAF_MIN_HITS_UNFILTERED);
 
+		// Hits sorted by offset (ties by input position), so a candidate is one index
+		// range; bin counts are kept up to date as hits leave the pool. Each round then
+		// costs the size of its candidate, not of the whole pool: a noisy recording has
+		// dozens of dense bins, and recounting the pool every round dominated a batch.
+		int n = hits.size();
+		long[] keys = new long[n];
+		for (int i = 0; i < n; i++) keys[i] = ((long) offset(hits.get(i)) << 32) | i;
+		java.util.Arrays.sort(keys);
+		int[] sortedOffset = new int[n];
+		int[] sortedIndex = new int[n];
+		for (int i = 0; i < n; i++) {
+			sortedOffset[i] = (int) (keys[i] >> 32);
+			sortedIndex[i] = (int) keys[i];
+		}
+		boolean[] removed = new boolean[n];
+		Map<Integer, Integer> counts = new HashMap<>();
+		for (OlafMatch m : hits) counts.merge(Math.floorDiv(offset(m), bin), 1, Integer::sum);
+		int remaining = n;
+
 		List<Occurrence> found = new ArrayList<>();
-		List<OlafMatch> pool = new ArrayList<>(hits);
-		while (pool.size() >= minUnfiltered) {
-			Map<Integer, Integer> counts = new HashMap<>();
-			for (OlafMatch m : pool) counts.merge(Math.floorDiv(offset(m), bin), 1, Integer::sum);
+		while (remaining >= minUnfiltered) {
 			int bestBin = 0;
 			int bestCount = 0;
 			for (Map.Entry<Integer, Integer> e : counts.entrySet()) {
@@ -153,24 +169,50 @@ final class BackfillMatcher {
 			if (bestCount < minUnfiltered) break;
 			int center = bestBin * bin + bin / 2;
 			int[] widths = tolerance > bin ? new int[]{tolerance, bin} : new int[]{bin};
-			List<OlafMatch> rest = null;
+			int from = 0;
+			int to = 0;
 			for (int width : widths) {
-				List<OlafMatch> candidate = new ArrayList<>();
-				rest = new ArrayList<>();
-				for (OlafMatch m : pool) {
-					if (Math.abs(offset(m) - center) <= width) candidate.add(m); else rest.add(m);
+				from = lowerBound(sortedOffset, center - width);
+				to = lowerBound(sortedOffset, center + width + 1);
+				int[] picked = new int[to - from];
+				int size = 0;
+				for (int i = from; i < to; i++) {
+					if (!removed[sortedIndex[i]]) picked[size++] = sortedIndex[i];
 				}
+				// Input order, as the pool had it.
+				java.util.Arrays.sort(picked, 0, size);
+				List<OlafMatch> candidate = new ArrayList<>(size);
+				for (int i = 0; i < size; i++) candidate.add(hits.get(picked[i]));
 				Occurrence o = evaluate(recordingId, candidate);
 				if (o != null) {
 					found.add(o);
 					break;
 				}
 			}
-			// The narrow candidate leaves the most hits for later rounds; it is always
-			// removed, matched or not, so the loop ends.
-			pool = rest;
+			// The last candidate tried leaves the pool, matched or not, so the loop ends;
+			// the narrow one leaves the most hits for later rounds.
+			for (int i = from; i < to; i++) {
+				int index = sortedIndex[i];
+				if (removed[index]) continue;
+				removed[index] = true;
+				remaining--;
+				int key = Math.floorDiv(sortedOffset[i], bin);
+				int left = counts.get(key) - 1;
+				if (left == 0) counts.remove(key); else counts.put(key, left);
+			}
 		}
 		return dropOverlapped(found);
+	}
+
+	/** First position in the sorted array whose value is at least {@code value}. */
+	private static int lowerBound(int[] sorted, int value) {
+		int lo = 0;
+		int hi = sorted.length;
+		while (lo < hi) {
+			int mid = (lo + hi) >>> 1;
+			if (sorted[mid] < value) lo = mid + 1; else hi = mid;
+		}
+		return lo;
 	}
 
 	/**

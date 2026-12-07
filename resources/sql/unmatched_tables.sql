@@ -25,16 +25,20 @@ TTL created_at + INTERVAL 3 DAY
 SETTINGS non_replicated_deduplication_window = 10000;
 
 -- Refine writes what it could not recognize either; new catalog tracks are matched against it.
+-- Sorted by hash, so the recording id of neighbouring rows is random: LowCardinality
+-- keeps it small (it was 80% of the table as plain String). Weekly partitions keep the
+-- number of parts low, since every hash lookup reads one granule per part; TTL drops
+-- whole weeks. 1024-row granules read 8x fewer rows per lookup than the default.
 CREATE TABLE IF NOT EXISTS olaf_unmatched_cold (
-    hash         Int64,
-    recording_id String,
-    t_abs        Int32,
+    hash         Int64 CODEC(Delta, ZSTD(1)),
+    recording_id LowCardinality(String),
+    t_abs        Int32 CODEC(ZSTD(1)),
     created_at   Date DEFAULT today()
 ) ENGINE = MergeTree
-PARTITION BY created_at
+PARTITION BY toMonday(created_at)
 ORDER BY hash
 TTL created_at + INTERVAL 90 DAY
-SETTINGS non_replicated_deduplication_window = 10000;
+SETTINGS index_granularity = 1024, ttl_only_drop_parts = 1, non_replicated_deduplication_window = 10000;
 
 -- Backfill uploads the prints of one batch of new tracks here and searches cold for
 -- all of them at once. Rows are only needed during the search; track_id = -1 marks
