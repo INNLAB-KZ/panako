@@ -3,6 +3,7 @@ package be.panako.http;
 import be.panako.strategy.QueryResult;
 import be.panako.strategy.QueryResultHandler;
 import be.panako.strategy.Strategy;
+import be.panako.strategy.olaf.OlafFingerprint;
 import be.panako.strategy.olaf.storage.OlafStorageClickHouse;
 import be.panako.strategy.panako.storage.PanakoStorageClickHouse;
 import be.panako.util.Config;
@@ -25,6 +26,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
@@ -53,6 +55,7 @@ import java.util.logging.Logger;
  * <ul>
  *   <li>{@code panako.monitor.request} / {@code panako.monitor.response}</li>
  *   <li>{@code panako.monitor.refine.request} / {@code panako.monitor.refine.response} (refine mode)</li>
+ *   <li>{@code panako.monitor.priority.request} (opt-in via {@code PANAKO_PRIORITY_ENABLED=true}, Stage-1 monitor workers only; polled before the regular queue)</li>
  *   <li>{@code panako-store-requests} / {@code panako-store-results}</li>
  * </ul>
  */
@@ -65,6 +68,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 	public static final String MODE_BOTH = PanakoKafkaWorker.MODE_BOTH;
 
 	private static final String DEFAULT_GROUP = "panako-workers";
+	private static final String DEFAULT_PRIORITY_REQUEST_STREAM = "panako.monitor.priority.request";
 	private static final String REFINE_GROUP = "panako-worker-refine";
 	private static final String REFINE_REQUEST_STREAM = "panako.monitor.refine.request";
 	private static final String REFINE_RESPONSE_STREAM = "panako.monitor.refine.response";
@@ -88,6 +92,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final String patchResultStream;
 
 	private final List<String> subscribedStreams;
+	/** Urgent Stage-1 stream; empty string when this worker does not handle priority. */
+	private final String priorityRequestStream;
 
 	private final JedisPool pool;
 	private final long claimIdleMs;
@@ -97,6 +103,21 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final RedisTaskDispatcher dispatcher;
 
 	private final MatchValidator validator = new MatchValidator();
+	/**
+	 * Unmatched fingerprints: Stage-1 stores gaps of full scans; refine with
+	 * {@code REFINE_SOURCE=AUTO} reads them. {@code null} when not used by this worker.
+	 */
+	private final UnmatchedFingerprints unmatched;
+	/** Refine scans stored gap fingerprints first and downloads audio only when none are stored. */
+	private final boolean refineFromPrints;
+	/** Backfill is configured for this worker (publish, consume, or both; see {@code BACKFILL_ROLE}). */
+	private final boolean backfillEnabled;
+	/** Publishes a backfill request after each new store. */
+	private final boolean backfillPublish;
+	/** Consumes the backfill request stream; a {@code CONSUME} worker reads nothing else. */
+	private final boolean backfillConsume;
+	private final String backfillRequestStream;
+	private final String backfillResponseStream;
 	/** match_percentage threshold above which the upload is treated as a duplicate of an already-indexed track. */
 	private static final double CONTENT_DUP_MATCH_PERCENTAGE = 0.99;
 
@@ -109,10 +130,32 @@ public class PanakoRedisStreamWorker implements Runnable {
 
 	public PanakoRedisStreamWorker(Strategy strategy, ReentrantLock writeLock,
 								   int maxUploadSizeMB, String workerMode) {
+		this(strategy, writeLock, maxUploadSizeMB, workerMode, null);
+	}
+
+	/** @param unmatchedOverride used instead of the configured unmatched storage when not {@code null} (tests) */
+	PanakoRedisStreamWorker(Strategy strategy, ReentrantLock writeLock, int maxUploadSizeMB, String workerMode,
+							UnmatchedFingerprints unmatchedOverride) {
 		this.strategy = strategy;
 		this.writeLock = writeLock;
 		this.maxBytes = (long) maxUploadSizeMB * 1024L * 1024L;
 		this.workerMode = workerMode == null ? MODE_STAGE1 : workerMode.toLowerCase();
+		this.refineFromPrints = this.workerMode.equals(MODE_REFINE)
+				&& "AUTO".equalsIgnoreCase(Config.get(Key.REFINE_SOURCE).trim())
+				&& UnmatchedFingerprints.enabledInConfig();
+		String kafkaMode = Config.get(Key.KAFKA_MODE).toUpperCase();
+		this.backfillEnabled = !this.workerMode.equals(MODE_REFINE)
+				&& (kafkaMode.equals("ALL") || kafkaMode.equals("STORE"))
+				&& Config.getBoolean(Key.BACKFILL_ENABLED)
+				&& UnmatchedFingerprints.enabledInConfig();
+		String backfillRole = Config.get(Key.BACKFILL_ROLE).trim().toUpperCase(Locale.ROOT);
+		this.backfillPublish = backfillEnabled && !backfillRole.equals("CONSUME");
+		this.backfillConsume = backfillEnabled && !backfillRole.equals("PUBLISH");
+		this.backfillRequestStream = backfillEnabled ? Config.get(Key.BACKFILL_REQUEST_STREAM) : "";
+		this.backfillResponseStream = backfillEnabled ? Config.get(Key.BACKFILL_RESPONSE_STREAM) : "";
+		this.unmatched = (this.workerMode.equals(MODE_STAGE1) && UnmatchedFingerprints.enabledInConfig())
+				|| refineFromPrints || backfillConsume
+				? (unmatchedOverride != null ? unmatchedOverride : UnmatchedFingerprints.fromConfig()) : null;
 
 		String mode = Config.get(Key.KAFKA_MODE).toUpperCase();
 		if (this.workerMode.equals(MODE_REFINE)) {
@@ -136,6 +179,9 @@ public class PanakoRedisStreamWorker implements Runnable {
 		List<String> streams = new ArrayList<>();
 		if (this.workerMode.equals(MODE_REFINE)) {
 			streams.add(monitorRequestStream);
+		} else if (backfillConsume && !backfillPublish) {
+			// Dedicated backfill worker: a slow cold search never holds up store requests.
+			streams.add(backfillRequestStream);
 		} else {
 			if (mode.equals("ALL") || mode.equals("STORE")) {
 				streams.add(storeRequestStream);
@@ -144,8 +190,17 @@ public class PanakoRedisStreamWorker implements Runnable {
 				}
 			}
 			if (mode.equals("ALL") || mode.equals("MONITOR")) streams.add(monitorRequestStream);
+			if (backfillConsume) streams.add(backfillRequestStream);
 		}
 		this.subscribedStreams = streams;
+
+		// Opt-in per container; only Stage-1 workers that handle monitor may touch the priority stream.
+		boolean priorityEnabled = Boolean.parseBoolean(getEnvOrDefault("PANAKO_PRIORITY_ENABLED", "false"))
+				&& this.workerMode.equals(MODE_STAGE1)
+				&& (mode.equals("ALL") || mode.equals("MONITOR"));
+		this.priorityRequestStream = priorityEnabled
+				? getEnvOrDefault("PANAKO_PRIORITY_REQUEST_STREAM", DEFAULT_PRIORITY_REQUEST_STREAM)
+				: "";
 
 		String host = getEnvOrDefault("REDIS_HOST", "127.0.0.1");
 		int port = Integer.parseInt(getEnvOrDefault("REDIS_PORT", "6379"));
@@ -183,7 +238,11 @@ public class PanakoRedisStreamWorker implements Runnable {
 		try (Jedis jedis = pool.getResource()) {
 			for (String stream : subscribedStreams) {
 				try {
-					jedis.xgroupCreate(stream, groupId, StreamEntryID.XGROUP_LAST_ENTRY, true);
+					// Backfill requests are published by store workers, possibly before any
+					// consumer exists: start that group at the beginning so none are skipped.
+					StreamEntryID start = stream.equals(backfillRequestStream)
+							? new StreamEntryID(0, 0) : StreamEntryID.XGROUP_LAST_ENTRY;
+					jedis.xgroupCreate(stream, groupId, start, true);
 					LOG.info("Created Redis consumer group '" + groupId + "' on stream '" + stream + "'");
 				} catch (Exception e) {
 					if (e.getMessage() != null && e.getMessage().contains("BUSYGROUP")) {
@@ -194,8 +253,22 @@ public class PanakoRedisStreamWorker implements Runnable {
 				}
 			}
 		}
+		if (!priorityRequestStream.isEmpty()) {
+			try (Jedis jedis = pool.getResource()) {
+				try {
+					jedis.xgroupCreate(priorityRequestStream, groupId, new StreamEntryID(0, 0), true);
+					LOG.info("Created Redis consumer group '" + groupId + "' on priority stream '" + priorityRequestStream + "'");
+				} catch (Exception e) {
+					if (e.getMessage() != null && e.getMessage().contains("BUSYGROUP")) {
+						LOG.fine("Consumer group '" + groupId + "' already exists on '" + priorityRequestStream + "'");
+					} else {
+						LOG.log(Level.WARNING, "Failed to create consumer group on '" + priorityRequestStream + "'", e);
+					}
+				}
+			}
+		}
 		this.dispatcher = new RedisTaskDispatcher(pool, groupId, consumerName,
-				subscribedStreams, claimIdleMs, blockMs);
+				subscribedStreams, priorityRequestStream, claimIdleMs, blockMs);
 	}
 
 	public void stop() {
@@ -256,10 +329,14 @@ public class PanakoRedisStreamWorker implements Runnable {
 		try {
 			if (stream.equals(storeRequestStream)) {
 				handleStoreRequest(key, body);
-			} else if (stream.equals(monitorRequestStream)) {
+			} else if (stream.equals(monitorRequestStream)
+					|| (!priorityRequestStream.isEmpty() && stream.equals(priorityRequestStream))) {
 				handleMonitorRequest(key, body);
 			} else if (stream.equals(patchRequestStream)) {
 				handlePatchRequest(key, body);
+			} else if (backfillConsume && stream.equals(backfillRequestStream)) {
+				if (Config.getInt(Key.BACKFILL_BATCH_SECONDS) > 0) handleBackfillBatch(stream, entry);
+				else handleBackfillRequest(key, body);
 			} else {
 				LOG.warning("Unknown stream: " + stream);
 			}
@@ -268,9 +345,11 @@ public class PanakoRedisStreamWorker implements Runnable {
 			String responseStream;
 			if (stream.equals(storeRequestStream)) responseStream = storeResultStream;
 			else if (stream.equals(patchRequestStream)) responseStream = patchResultStream;
+			else if (backfillConsume && stream.equals(backfillRequestStream)) responseStream = backfillResponseStream;
 			else responseStream = monitorResultStream;
 			try {
-				sendError(responseStream, key, e.getMessage());
+				if (responseStream.equals(backfillResponseStream)) sendBackfillError(key, e.getMessage());
+				else sendError(responseStream, key, e.getMessage());
 			} catch (Exception sendErr) {
 				LOG.log(Level.WARNING, "Failed to send error response", sendErr);
 				throw new IllegalStateException("Failed to publish Redis error result", sendErr);
@@ -411,6 +490,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 			json.append("}");
 			send(storeResultStream, requestId, json.toString());
 			LOG.info("Redis store completed: " + filename + " in " + processingTimeMs + "ms");
+			if (backfillPublish) publishBackfillRequest(identifier, isrc, filename, audioUrl);
 
 		} catch (Exception e) {
 			LOG.log(Level.SEVERE, "Redis store failed for " + audioUrl, e);
@@ -426,6 +506,16 @@ public class PanakoRedisStreamWorker implements Runnable {
 		String audioUrl = extractJsonString(body, "audio_url");
 		String recordingId = extractJsonString(body, "recording_id");
 		if (recordingId == null) recordingId = key;
+		List<int[]> segments = extractSegments(body);
+
+		if (refineFromPrints) {
+			List<OlafFingerprint> hot = unmatched.readHot(recordingId);
+			if (!hot.isEmpty()) {
+				handleRefineFromPrints(recordingId, segments, hot);
+				return;
+			}
+			LOG.info("No stored fingerprints for " + recordingId + "; refining from audio");
+		}
 
 		if (audioUrl == null || audioUrl.isEmpty()) {
 			sendError(monitorResultStream, recordingId, "Missing 'audio_url'");
@@ -439,8 +529,6 @@ public class PanakoRedisStreamWorker implements Runnable {
 		if (filename == null || filename.isEmpty()) {
 			filename = "audio.mp3";
 		}
-
-		List<int[]> segments = extractSegments(body);
 
 		Path audioFile = null;
 		try {
@@ -493,9 +581,19 @@ public class PanakoRedisStreamWorker implements Runnable {
 
 			long processingTimeMs = System.currentTimeMillis() - startTime;
 
-			String monitorJson = MonitorHandler.buildResponseJson(strategy, allResults, filePath, processingTimeMs);
+			List<MonitorHandler.MergedMatch> merged = MonitorHandler.computeMergedMatches(strategy, allResults, filePath);
+			String monitorJson = MonitorHandler.buildResponseJson(merged, filePath, processingTimeMs);
+			// Gaps go to the hot table before the response, so a refine task started from
+			// the response finds them. Only full scans: a segments request has no gaps of its own.
+			String unmatchedField = "";
+			if (unmatched != null && (segments == null || segments.isEmpty())) {
+				boolean stored = unmatched.storeGaps(recordingId, strategy, filePath, totalDuration, merged);
+				unmatchedField = "\"unmatched_stored\":" + stored + ",";
+			}
 			String json = "{\"recording_id\":\"" + HttpUtil.escapeJson(recordingId != null ? recordingId : "") + "\"," +
 					"\"duration_seconds\":" + HttpUtil.formatOneDecimal(totalDuration) + "," +
+					(refineFromPrints ? "\"source\":\"audio\"," : "") +
+					unmatchedField +
 					monitorJson.substring(1);
 
 			send(monitorResultStream, recordingId, json);
@@ -508,6 +606,288 @@ public class PanakoRedisStreamWorker implements Runnable {
 			if (audioFile != null) {
 				try { Files.deleteIfExists(audioFile); } catch (IOException ignored) {}
 			}
+		}
+	}
+
+	/** Best effort: the store already succeeded and its result is published. */
+	private void publishBackfillRequest(int identifier, String isrc, String filename, String audioUrl) {
+		String request = "{\"resource_id\":" + identifier
+				+ ",\"isrc\":\"" + HttpUtil.escapeJson(isrc) + "\""
+				+ ",\"filename\":\"" + HttpUtil.escapeJson(filename) + "\""
+				+ ",\"audio_url\":\"" + HttpUtil.escapeJson(audioUrl) + "\"}";
+		try {
+			send(backfillRequestStream, String.valueOf(identifier), request);
+		} catch (Exception e) {
+			LOG.log(Level.WARNING, "Could not publish backfill request for " + identifier, e);
+		}
+	}
+
+	/**
+	 * Finds a newly stored track in the cold unmatched fingerprints. The track is
+	 * downloaded again: reading its prints from {@code olaf_fingerprints} by
+	 * resource would scan the whole catalog, which is ordered by hash.
+	 */
+	private void handleBackfillRequest(String key, String body) {
+		Long resourceId = extractJsonLong(body, "resource_id");
+		String isrc = extractJsonString(body, "isrc");
+		String filename = extractJsonString(body, "filename");
+		String audioUrl = extractJsonString(body, "audio_url");
+		String responseKey = resourceId != null ? String.valueOf(resourceId) : key;
+		if (audioUrl == null || audioUrl.isEmpty()) {
+			sendBackfillError(responseKey, "Missing 'audio_url'");
+			return;
+		}
+		if (!(strategy instanceof be.panako.strategy.olaf.OlafStrategy)) {
+			sendBackfillError(responseKey, "Backfill requires the OLAF strategy");
+			return;
+		}
+		Path trackFile = null;
+		try {
+			trackFile = Files.createTempFile("panako_backfill_", "_" + (filename != null ? filename : "track"));
+			try {
+				AudioDownloadRouter.download(audioUrl, trackFile, maxBytes);
+			} catch (IOException e) {
+				sendBackfillError(responseKey, "Download failed: " + e.getMessage());
+				return;
+			}
+			long startTime = System.currentTimeMillis();
+			List<OlafFingerprint> prints =
+					((be.panako.strategy.olaf.OlafStrategy) strategy).toFingerprints(trackFile.toAbsolutePath().toString());
+			List<BackfillMatcher.Occurrence> found = unmatched.backfill(prints);
+			long processingTimeMs = System.currentTimeMillis() - startTime;
+			if (found.isEmpty()) {
+				// Most new tracks are found nowhere; the consumer only needs the hits.
+				LOG.info("Redis backfill completed: " + responseKey + " found nowhere in "
+						+ processingTimeMs + "ms (not published)");
+				return;
+			}
+
+			publishBackfillResult(responseKey, resourceId, isrc, filename, found, processingTimeMs);
+		} catch (Exception e) {
+			LOG.log(Level.SEVERE, "Redis backfill failed for " + responseKey, e);
+			sendBackfillError(responseKey, e.getMessage());
+		} finally {
+			if (trackFile != null) {
+				try { Files.deleteIfExists(trackFile); } catch (IOException ignored) {}
+			}
+		}
+	}
+
+	private void publishBackfillResult(String responseKey, Long resourceId, String isrc, String filename,
+									   List<BackfillMatcher.Occurrence> found, long processingTimeMs) {
+		StringBuilder json = new StringBuilder();
+		json.append("{\"status\":\"ok\"");
+		json.append(",\"resource_id\":").append(resourceId != null ? String.valueOf(resourceId) : "null");
+		json.append(",\"isrc\":").append(StoreFingerprintsHandler.jsonNullableString(isrc));
+		json.append(",\"filename\":").append(StoreFingerprintsHandler.jsonNullableString(filename));
+		json.append(",\"processing_time_ms\":").append(processingTimeMs);
+		json.append(",\"matches_count\":").append(found.size());
+		json.append(",\"matches\":[");
+		for (int i = 0; i < found.size(); i++) {
+			BackfillMatcher.Occurrence o = found.get(i);
+			if (i > 0) json.append(',');
+			json.append("{\"recording_id\":\"").append(HttpUtil.escapeJson(o.recordingId)).append("\"");
+			json.append(",\"query_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryStart));
+			json.append(",\"query_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.queryEnd));
+			json.append(",\"match_start_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refStart));
+			json.append(",\"match_end_seconds\":").append(String.format(Locale.ROOT, "%.1f", o.refEnd));
+			json.append(",\"score\":").append(o.score);
+			json.append(",\"match_percentage\":").append(String.format(Locale.ROOT, "%.3f", o.matchPercentage));
+			json.append(",\"time_factor\":").append(String.format(Locale.ROOT, "%.3f", o.timeFactor));
+			json.append('}');
+		}
+		json.append("]}");
+		send(backfillResponseStream, responseKey, json.toString());
+		LOG.info("Redis backfill completed: " + responseKey + " found in " + found.size()
+				+ " places in " + processingTimeMs + "ms");
+	}
+
+	/** One request of a backfill batch. */
+	private static final class BackfillItem {
+		final Map<String, String> fields;
+		final String responseKey;
+		final Long resourceId;
+		final String isrc;
+		final String filename;
+
+		BackfillItem(Map<String, String> fields, String responseKey, Long resourceId, String isrc, String filename) {
+			this.fields = fields;
+			this.responseKey = responseKey;
+			this.resourceId = resourceId;
+			this.isrc = isrc;
+			this.filename = filename;
+		}
+	}
+
+	/** A failed batch search is retried this many times before the requests get an error. */
+	static final int BACKFILL_ATTEMPTS = 3;
+
+	/**
+	 * Collects backfill requests until {@code BACKFILL_BATCH_SECONDS} after the first
+	 * one was published, or until {@code BACKFILL_BATCH_SIZE} are collected, then
+	 * searches cold once for all tracks. One cold search reads about the same data
+	 * whatever the number of tracks, so a batch costs far less than a search per track.
+	 * The dispatcher acknowledges the first entry; the others are acknowledged here,
+	 * after the batch has been answered.
+	 */
+	private void handleBackfillBatch(String stream, StreamEntry first) {
+		int size = Math.max(1, Config.getInt(Key.BACKFILL_BATCH_SIZE));
+		long deadline = first.getID().getTime() + Config.getInt(Key.BACKFILL_BATCH_SECONDS) * 1000L;
+		List<StreamEntry> entries = new ArrayList<>();
+		entries.add(first);
+		long lastRenew = System.currentTimeMillis();
+		while (running && entries.size() < size && System.currentTimeMillis() < deadline) {
+			long block = Math.max(1, Math.min(5000, deadline - System.currentTimeMillis()));
+			try (Jedis jedis = pool.getResource()) {
+				List<Map.Entry<String, List<StreamEntry>>> read = jedis.xreadGroup(groupId, consumerName,
+						redis.clients.jedis.params.XReadGroupParams.xReadGroupParams()
+								.count(size - entries.size()).block((int) block),
+						Map.of(stream, StreamEntryID.UNRECEIVED_ENTRY));
+				if (read != null) for (Map.Entry<String, List<StreamEntry>> e : read) entries.addAll(e.getValue());
+				if (System.currentTimeMillis() - lastRenew > 60_000) {
+					renew(jedis, stream, entries);
+					lastRenew = System.currentTimeMillis();
+				}
+			} catch (Exception e) {
+				LOG.log(Level.WARNING, "Backfill batch read failed; searching what was collected", e);
+				break;
+			}
+		}
+
+		List<BackfillItem> items = new ArrayList<>();
+		java.util.Map<Long, List<OlafFingerprint>> tracks = new java.util.LinkedHashMap<>();
+		long started = System.currentTimeMillis();
+		for (StreamEntry entry : entries) {
+			Map<String, String> fields = entry.getFields();
+			String body = fields.get("value") != null ? fields.get("value") : fields.getOrDefault("payload", "");
+			Long resourceId = extractJsonLong(body, "resource_id");
+			String responseKey = resourceId != null ? String.valueOf(resourceId) : fields.get("key");
+			BackfillItem item = new BackfillItem(fields, responseKey, resourceId,
+					extractJsonString(body, "isrc"), extractJsonString(body, "filename"));
+			items.add(item);
+			try {
+				tracks.put((long) (items.size() - 1), trackPrints(extractJsonString(body, "audio_url"), item.filename));
+			} catch (Exception e) {
+				sendBackfillError(responseKey, e.getMessage());
+			}
+		}
+		try {
+			try (Jedis jedis = pool.getResource()) { renew(jedis, stream, entries); }
+			java.util.Map<Long, List<BackfillMatcher.Occurrence>> found =
+					tracks.isEmpty() ? java.util.Collections.emptyMap() : unmatched.backfillBatch(tracks);
+			long processingTimeMs = System.currentTimeMillis() - started;
+			for (Long index : tracks.keySet()) {
+				BackfillItem item = items.get(index.intValue());
+				List<BackfillMatcher.Occurrence> occurrences = found.get(index);
+				if (occurrences == null || occurrences.isEmpty()) {
+					LOG.info("Redis backfill completed: " + item.responseKey + " found nowhere in batch of "
+							+ tracks.size() + " in " + processingTimeMs + "ms (not published)");
+				} else {
+					publishBackfillResult(item.responseKey, item.resourceId, item.isrc, item.filename,
+							occurrences, processingTimeMs);
+				}
+			}
+		} catch (Exception e) {
+			LOG.log(Level.SEVERE, "Redis backfill batch of " + tracks.size() + " failed", e);
+			// A failed search says nothing about the tracks: queue them again, and only
+			// report an error once the attempts are used up.
+			for (Long index : tracks.keySet()) {
+				BackfillItem item = items.get(index.intValue());
+				int attempt = 1;
+				try { attempt = Integer.parseInt(item.fields.getOrDefault("attempt", "1")); } catch (NumberFormatException ignored) {}
+				if (attempt >= BACKFILL_ATTEMPTS) {
+					sendBackfillError(item.responseKey, e.getMessage());
+					continue;
+				}
+				try (Jedis jedis = pool.getResource()) {
+					Map<String, String> retry = new HashMap<>(item.fields);
+					retry.put("attempt", String.valueOf(attempt + 1));
+					jedis.xadd(stream, XAddParams.xAddParams().maxLen(100000).approximateTrimming(), retry);
+				} catch (Exception requeue) {
+					LOG.log(Level.WARNING, "Could not queue backfill request " + item.responseKey + " again", requeue);
+					sendBackfillError(item.responseKey, e.getMessage());
+				}
+			}
+		} finally {
+			if (entries.size() > 1) {
+				try (Jedis jedis = pool.getResource()) {
+					StreamEntryID[] ids = entries.subList(1, entries.size()).stream()
+							.map(StreamEntry::getID).toArray(StreamEntryID[]::new);
+					jedis.xack(stream, groupId, ids);
+				} catch (Exception e) {
+					LOG.log(Level.WARNING, "Could not acknowledge backfill batch entries", e);
+				}
+			}
+		}
+	}
+
+	/** Keeps the batch entries owned by this consumer so no reclaim takes them mid-batch. */
+	private void renew(Jedis jedis, String stream, List<StreamEntry> entries) {
+		StreamEntryID[] ids = entries.stream().map(StreamEntry::getID).toArray(StreamEntryID[]::new);
+		jedis.xclaimJustId(stream, groupId, consumerName, 0,
+				redis.clients.jedis.params.XClaimParams.xClaimParams(), ids);
+	}
+
+	/** Downloads a track and returns its prints; the temp file is always removed. */
+	private List<OlafFingerprint> trackPrints(String audioUrl, String filename) throws IOException {
+		if (audioUrl == null || audioUrl.isEmpty()) throw new IllegalArgumentException("Missing 'audio_url'");
+		if (!(strategy instanceof be.panako.strategy.olaf.OlafStrategy)) {
+			throw new IllegalStateException("Backfill requires the OLAF strategy");
+		}
+		Path trackFile = Files.createTempFile("panako_backfill_", "_" + (filename != null ? filename : "track"));
+		try {
+			try {
+				AudioDownloadRouter.download(audioUrl, trackFile, maxBytes);
+			} catch (IOException e) {
+				throw new IOException("Download failed: " + e.getMessage(), e);
+			}
+			return ((be.panako.strategy.olaf.OlafStrategy) strategy).toFingerprints(trackFile.toAbsolutePath().toString());
+		} finally {
+			Files.deleteIfExists(trackFile);
+		}
+	}
+
+	/**
+	 * Refine from the gap fingerprints Stage-1 stored: no download and no waveform.
+	 * Scans the requested segments (or every stored print) with the configured
+	 * windows, then stores what is still unrecognized in the cold table. The second
+	 * pass and boundary refinement need audio and are skipped here. Without audio the
+	 * recording length is not known, so {@code duration_seconds} is the time of the
+	 * last stored print or segment end.
+	 */
+	private void handleRefineFromPrints(String recordingId, List<int[]> segments, List<OlafFingerprint> hot) {
+		try {
+			long startTime = System.currentTimeMillis();
+			FingerprintWindows windows = new FingerprintWindows(recordingId, hot);
+			int stepSize = Config.getInt(Key.MONITOR_STEP_SIZE);
+			int overlap = Config.getInt(Key.MONITOR_OVERLAP);
+			double duration = hot.get(hot.size() - 1).t1 * UnmatchedGaps.secondsPerBlock();
+			List<QueryResult> allResults = new ArrayList<>();
+			if (segments != null && !segments.isEmpty()) {
+				for (int[] seg : segments) {
+					if (seg[1] - seg[0] <= 0) continue;
+					duration = Math.max(duration, seg[1]);
+					allResults.addAll(MonitorHandler.scanWindows(strategy, windows, seg[0], seg[1], stepSize, overlap));
+				}
+			} else {
+				allResults.addAll(MonitorHandler.scanWindows(strategy, windows, 0, duration, stepSize, overlap));
+			}
+			long processingTimeMs = System.currentTimeMillis() - startTime;
+
+			List<MonitorHandler.MergedMatch> merged = MonitorHandler.computeMergedMatches(strategy, allResults, null);
+			String monitorJson = MonitorHandler.buildResponseJson(merged, null, processingTimeMs);
+			boolean coldStored = unmatched.storeCold(recordingId, hot, merged);
+			String json = "{\"recording_id\":\"" + HttpUtil.escapeJson(recordingId) + "\"," +
+					"\"duration_seconds\":" + HttpUtil.formatOneDecimal(duration) + "," +
+					"\"source\":\"fingerprints\"," +
+					"\"unmatched_cold_stored\":" + coldStored + "," +
+					monitorJson.substring(1);
+			send(monitorResultStream, recordingId, json);
+			LOG.info("Redis refine from " + hot.size() + " stored fingerprints completed: " + recordingId
+					+ " in " + processingTimeMs + "ms");
+		} catch (Exception e) {
+			LOG.log(Level.SEVERE, "Redis refine from stored fingerprints failed for " + recordingId, e);
+			sendError(monitorResultStream, recordingId, e.getMessage());
 		}
 	}
 
@@ -652,6 +1032,15 @@ public class PanakoRedisStreamWorker implements Runnable {
 				",\"recording_id\":\"" + HttpUtil.escapeJson(key != null ? key : "") + "\"" +
 				",\"error\":\"" + HttpUtil.escapeJson(message != null ? message : "unknown") + "\"}";
 		send(stream, key, json);
+	}
+
+	/** Backfill errors name the track ({@code resource_id}), not a recording. */
+	private void sendBackfillError(String resourceKey, String message) {
+		String id = resourceKey != null && resourceKey.matches("-?[0-9]+") ? resourceKey : "null";
+		String json = "{\"status\":\"error\"" +
+				",\"resource_id\":" + id +
+				",\"error\":\"" + HttpUtil.escapeJson(message != null ? message : "unknown") + "\"}";
+		send(backfillResponseStream, resourceKey, json);
 	}
 
 	// ─────────────────────────────────────────────────────────────────────

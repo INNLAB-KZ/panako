@@ -1,0 +1,90 @@
+# Monitor workers (Stage-1 priority, Stage-1 regular, refine) for one host.
+#
+# The same file is deployed unchanged to every worker host as
+# /home/bekzat/panako/docker-compose.yml. Per-host differences (replica counts,
+# CPU quotas, ClickHouse endpoint, secrets) live only in that host's .env file.
+# See deploy/monitor/.env.example and deploy/monitor/README.md.
+
+name: panako
+
+x-worker: &worker
+  image: ${PANAKO_IMAGE:?set PANAKO_IMAGE}
+  restart: unless-stopped
+  mem_limit: 4608m
+  memswap_limit: 4608m
+  logging:
+    driver: json-file
+    options:
+      max-size: 20m
+      max-file: "3"
+
+x-common-env: &common-env
+  STRATEGY: OLAF
+  OLAF_STORAGE: CLICKHOUSE
+  OLAF_CLICKHOUSE_URL: ${OLAF_CLICKHOUSE_URL:?set OLAF_CLICKHOUSE_URL}
+  OLAF_CACHE_TO_FILE: "FALSE"
+  OLAF_USE_CACHED_PRINTS: "FALSE"
+  CLICKHOUSE_HOST: ${CLICKHOUSE_HOST:?set CLICKHOUSE_HOST}
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER:?set CLICKHOUSE_USER}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD}
+  AUDIO_CDN_HOST: cdn-broadcast.ozenx.io
+  AUDIO_ORIGIN_BASE_URL: https://hel1.your-objectstorage.com/broadcast
+  AUDIO_ORIGIN_FALLBACK_TO_CDN: "true"
+  API_KEY: ${API_KEY:?set API_KEY}
+  SERVER_PORT: "8080"
+  # Unmatched fingerprints (API_README.md). Off unless the host .env enables them;
+  # the URL must point at ch01 on Main, the only server with the tables.
+  UNMATCHED_ENABLED: ${UNMATCHED_ENABLED:-FALSE}
+  UNMATCHED_CLICKHOUSE_URL: ${UNMATCHED_CLICKHOUSE_URL:-}
+  KAFKA_ENABLED: "FALSE"
+  KAFKA_MODE: MONITOR
+  REDIS_ENABLED: "true"
+  REDIS_HOST: ${REDIS_HOST:?set REDIS_HOST}
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+  REDIS_WORKER_THREADS: "1"
+  MONITOR_PARALLEL_WINDOWS: "2"
+  MONITOR_STEP_SIZE_FINE: "15"
+  MONITOR_OVERLAP_FINE: "5"
+  MONITOR_GAP_MIN_SECONDS: "99999"
+  MONITOR_REFINE_THRESHOLD: "99999"
+  JAVA_TOOL_OPTIONS: -Xmx3584m -XX:+ExitOnOutOfMemoryError
+
+services:
+  # Stage-1 workers that take panako.monitor.priority.request first, then the regular queue.
+  stage1-priority:
+    <<: *worker
+    cpus: ${STAGE1_CPUS:-0}
+    environment:
+      <<: *common-env
+      PANAKO_WORKER_MODE: stage1
+      PANAKO_PRIORITY_ENABLED: "true"
+      MONITOR_STEP_SIZE: "45"
+      MONITOR_OVERLAP: "15"
+    deploy:
+      replicas: ${STAGE1_PRIORITY_REPLICAS:-0}
+
+  # Stage-1 workers for the regular queue only; they never touch the priority stream.
+  stage1:
+    <<: *worker
+    cpus: ${STAGE1_CPUS:-0}
+    environment:
+      <<: *common-env
+      PANAKO_WORKER_MODE: stage1
+      PANAKO_PRIORITY_ENABLED: "false"
+      MONITOR_STEP_SIZE: "45"
+      MONITOR_OVERLAP: "15"
+    deploy:
+      replicas: ${STAGE1_REPLICAS:-0}
+
+  refine:
+    <<: *worker
+    cpus: ${REFINE_CPUS:-3}
+    environment:
+      <<: *common-env
+      PANAKO_WORKER_MODE: refine
+      REFINE_SOURCE: ${REFINE_SOURCE:-AUDIO}
+      MONITOR_STEP_SIZE: "30"
+      MONITOR_OVERLAP: "10"
+    deploy:
+      replicas: ${REFINE_REPLICAS:-0}

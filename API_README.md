@@ -131,6 +131,8 @@ Store audio fingerprints. Accepts `multipart/form-data` with field name `audio`.
 
 OLAF indexes audio longer than five minutes in overlapping five-minute chunks under one resource ID. Stored fingerprint times remain relative to the full track. For OLAF, content deduplication of audio longer than 30 seconds queries overlapping 30-second windows across the whole file and requires every window to match the same track at a consistent alignment, with a duration within 5 seconds. The response reports the stored fingerprint count. If any chunk fails, indexing returns an error and removes partial ClickHouse rows.
 
+OLAF suppresses an isolated impulse of at most two PCM16 quantization steps in an otherwise zero analysis frame. Other frames retain their original samples. Each extraction is limited to 2,000,000 generated fingerprints: excessive spectral peak combinations fail the task with an explicit error, rather than returning truncated fingerprints or exhausting the JVM heap. This guard applies to both indexing and recognition.
+
 Filename should be `ISRC.ext` (e.g. `USRC17607839.mp3`). The ISRC is extracted and returned in the response.
 
 ```bash
@@ -196,6 +198,57 @@ If the uploaded file is 0 bytes, no indexing happens:
 ```
 
 All status responses (`ok`, `already_exists`, `already_indexed_match`, `skipped_empty`) are HTTP **200 OK**. Only `400`/`500` indicate real errors.
+
+### `GET /api/v1/index/status?identifier=2027580415`
+
+Read-only verification of an OLAF ClickHouse resource. Requires the usual API key.
+`identifier` must be a positive signed 32-bit integer. Use the stored canonical
+`panako_identifier` when a submitted ISRC was linked to another recording.
+
+```json
+{"status":"ok","identifier":2027580415,"indexed":true,"state":"indexed"}
+```
+
+HTTP 200 states:
+
+| State | `indexed` | Meaning |
+|---|---|---|
+| `indexed` | true | Valid metadata and at least one physical fingerprint row exist. |
+| `missing_metadata` | false | No active metadata; the resource is not eligible for recognition. |
+| `incomplete_store` | false | Placeholder metadata with zero duration and zero fingerprints. A store may still be running, may have been interrupted, or may have produced no fingerprints. |
+| `invalid_metadata` | false | Metadata has an empty path, invalid duration or non-positive fingerprint count. |
+| `missing_fingerprints` | false | Metadata claims an index but no fingerprint rows exist. |
+
+This is a presence check, not a complete fingerprint-count or recognition-quality audit.
+An absent metadata row returns immediately; otherwise the endpoint checks actual
+fingerprints and rechecks metadata after the scan. Concurrent writes can change
+the index after any response; callers still need idempotent store tasks.
+
+HTTP 503 means **unknown**, never absent: database error, timeout, or another
+verification in progress. It includes `Retry-After: 5` and no `indexed` field.
+Do not clear indexing flags, enqueue repairs, or return `ALREADY_INDEXED` on 503,
+network errors, authentication errors, invalid responses or an old server's 404.
+HTTP 400 rejects invalid identifiers; 501 means unsupported strategy/storage.
+Responses use `Cache-Control: no-store`.
+
+Fingerprint rows are sorted by hash. The presence query may scan a large table;
+it is limited to two threads, 15 seconds per SQL statement, 256 MiB query memory
+and one concurrent check per API process. Limit caller concurrency and retry with
+backoff. Do not call this endpoint once per catalog item for bulk reconciliation.
+
+For `missing_metadata`, normal validated ingestion can restore a resource after
+checking intentional exclusions and pending delete/store operations. For
+`invalid_metadata` or `missing_fingerprints`, use a controlled repair workflow:
+existing store endpoints can trust positive metadata, so blindly retrying
+`store/url` may return `already_exists` without repairing missing fingerprints.
+OLAF writes the `incomplete_store` placeholder before the first chunk of audio longer
+than five minutes, so this state is expected while such a store runs. Treat it as
+pending, and do not report it as an index failure while a task is running. A normal
+store request repairs a placeholder left by an interrupted store: it deletes the
+placeholder and partial fingerprints, then stores again. For the same reason, send
+that request only after confirming that no store task for the resource is in flight,
+or it can delete rows that the running store is still writing.
+This endpoint never mutates data or publishes queue messages.
 
 ### `POST /api/v1/store/url`
 
@@ -718,6 +771,12 @@ When `REDIS_ENABLED=true`, workers also consume tasks from Redis Streams instead
 | `panako.monitor.request` | `panako.monitor.response` | Monitor long audio for multiple matches |
 | `panako.monitor.refine.request` | `panako.monitor.refine.response` | Stage 3 refine (dedicated pool, `PANAKO_WORKER_MODE=refine`) |
 
+Priority Stage 1 is opt-in per container: `PANAKO_PRIORITY_ENABLED` (`true`/`false`, default `false`)
+and `PANAKO_PRIORITY_REQUEST_STREAM` (default `panako.monitor.priority.request`). When true, a
+`stage1` worker with `KAFKA_MODE` `ALL`/`MONITOR` reads this stream (non-blocking, group
+`REDIS_GROUP_ID`) before each read of `panako.monitor.request`; responses still go to
+`panako.monitor.response`. Ignored by `refine` workers and `STORE`-only workers.
+
 Set `REDIS_STORE_PATCH_ENABLED=false` to exclude `panako-store-patch` from a Redis
 STORE/ALL worker while continuing ingestion. Default: `true`. This pauses maintenance
 only for workers with this setting; queued requests remain in Redis.
@@ -736,6 +795,122 @@ When configured for `cdn-broadcast.ozenx.io` and
 `https://hel1.your-objectstorage.com/broadcast`, path and query are preserved. URL logs omit query
 parameters. Both `panako.monitor.request` and `panako.monitor.refine.request` use this shared
 download path.
+
+### Unmatched fingerprints
+
+Stage-1 can keep the fingerprints of the parts of a recording that no catalog track
+covered. They are stored in ClickHouse, so these parts can be scanned again later
+without the audio.
+
+| Variable | Default | Description |
+|---|---|---|
+| `UNMATCHED_ENABLED` | `FALSE` | Store unmatched fingerprints |
+| `UNMATCHED_CLICKHOUSE_URL` | empty | JDBC URL of the server that holds the tables; empty disables the feature |
+| `UNMATCHED_MIN_GAP_SECONDS` | `10` | Shortest gap whose fingerprints are stored |
+| `REFINE_SOURCE` | `AUDIO` | Refine workers: `AUDIO` always downloads the recording; `AUTO` scans stored gap fingerprints and downloads only when none are stored |
+
+Create the tables once, by hand, with `resources/sql/unmatched_tables.sql`, on the server
+`UNMATCHED_CLICKHOUSE_URL` points to. They are plain `MergeTree` tables and are not
+replicated, so every worker must use the same server. Workers never create these tables. If
+the tables are missing, nothing is stored and the worker logs a warning.
+
+- `olaf_unmatched_hot`: Stage-1 gaps, ordered by `(recording_id, t_abs)`, kept 3 days.
+- `olaf_unmatched_cold`: parts that refine also could not recognize, ordered by `hash`,
+  kept 90 days.
+
+`t_abs` is the absolute OLAF block in the recording: `OLAF_STEP_SIZE / OLAF_SAMPLE_RATE`
+seconds per block, which is 8 ms with the defaults.
+
+When the feature is on, a Stage-1 response for a full scan (no `segments`) contains
+`"unmatched_stored": true|false`. Gaps are written before the response is published.
+A gap lies between the occurrence windows of accepted tracks; the whole recording is a gap
+when nothing is recognized. `false` means nothing was stored (ClickHouse error, missing
+tables, or no `recording_id`); recognition of the recording is not affected. One insert is
+made per recording, with `insert_deduplication_token` = `<recording_id>:hot`, so a
+retried task does not add rows. A second request with the same `recording_id` within the
+deduplication window keeps the first gaps.
+
+With `REFINE_SOURCE=AUTO` (and the feature on), a refine worker first reads the hot
+fingerprints of the `recording_id`:
+
+- **Found:** no download. The worker scans the requested `segments` (or every stored
+  fingerprint when there are none) with `MONITOR_STEP_SIZE`/`MONITOR_OVERLAP` windows.
+  The response has `"source":"fingerprints"` and an empty `waveform`. The second pass and
+  boundary refinement need audio and are skipped. `duration_seconds` is the time of the last
+  stored fingerprint or segment end, because the length of the recording is not known.
+  Stored fingerprints outside every recognized occurrence, including those outside the
+  requested segments, are written to the cold table. `"unmatched_cold_stored"` reports
+  whether that worked.
+- **Not found** (nothing stored, expired, or ClickHouse unavailable): the old audio path,
+  with `"source":"audio"`. Without `audio_url` this is the usual `Missing 'audio_url'` error.
+  Nothing is written to the cold table.
+
+Keep sending `audio_url` in refine requests: it is the fallback.
+
+### Backfill: new tracks in old recordings
+
+With `BACKFILL_ENABLED=TRUE` (plus the unmatched storage), a Redis worker that handles store
+(`KAFKA_MODE` `ALL` or `STORE`) finds each newly stored track in `olaf_unmatched_cold`, that
+is, in recordings where it played before it was in the catalog.
+
+| Variable | Default | Description |
+|---|---|---|
+| `BACKFILL_ENABLED` | `FALSE` | Publish a backfill request after each store and consume backfill requests |
+| `BACKFILL_ROLE` | `BOTH` | `BOTH`: publish and consume. `PUBLISH`: only publish after store. `CONSUME`: only consume backfill requests and read no other stream |
+| `BACKFILL_REQUEST_STREAM` | `panako.backfill.request` | Request stream |
+| `BACKFILL_RESPONSE_STREAM` | `panako.backfill.response` | Result stream |
+| `BACKFILL_BATCH_SECONDS` | `900` | Collect requests this long after the first was published, then search once for all. `0`: one search per request |
+| `BACKFILL_BATCH_SIZE` | `50` | Search as soon as a batch holds this many requests |
+| `BACKFILL_QUERY_RANGE` | `1` | Neighbouring hashes searched per track print; each one multiplies the cold rows read |
+| `BACKFILL_MAX_HITS_PER_HASH` | `200` | Cold hits of a more common hash are ignored as noise |
+
+A backfill search grows with the cold table and can take tens of seconds. In production the
+store worker runs with `BACKFILL_ROLE=PUBLISH` and a separate container with
+`BACKFILL_ROLE=CONSUME` (same image, `KAFKA_MODE=STORE`, same unmatched storage) handles the
+searches, so store requests never wait behind a backfill.
+
+Batches: a track's prints touch almost every part of the hash-ordered cold table, so
+one search reads about the same data whether it looks for one track or fifty. The
+worker therefore collects requests (`BACKFILL_BATCH_SECONDS`, `BACKFILL_BATCH_SIZE`)
+and searches cold once per batch: the batch prints go into `olaf_backfill_batch`,
+ClickHouse marks the common hashes and keeps only (track, recording) pairs with enough
+hits at one time offset, and only those hits are matched in Java. A result therefore
+arrives up to `BACKFILL_BATCH_SECONDS` after the store. Apply the `olaf_backfill_batch`
+statement of `resources/sql/unmatched_tables.sql` before enabling batches.
+
+After a store with status `ok`, and after its result is published, the worker adds a request.
+`already_exists`, `already_indexed_match` and failed stores add none. A failure to publish
+the request is logged and does not change the store result.
+
+```json
+{"resource_id": 1612789453, "isrc": "DGA062269137", "filename": "DGA062269137.m4a",
+ "audio_url": "https://.../tracks/DGA062269137.m4a"}
+```
+
+The worker downloads the track again and fingerprints it. This is cheaper than reading the
+track's fingerprints from `olaf_fingerprints`, which is ordered by hash. It then looks up
+the track's hashes (±`OLAF_QUERY_RANGE`) in the cold table. Hits are grouped per
+recording and split into plays by time offset. Each play passes the same time alignment as
+a monitor window and the `MONITOR_MIN_SCORE` / `MONITOR_MIN_PERCENTAGE` thresholds.
+
+```json
+{"status": "ok", "resource_id": 1612789453, "isrc": "DGA062269137",
+ "filename": "DGA062269137.m4a", "processing_time_ms": 914, "matches_count": 1,
+ "matches": [{"recording_id": "01a22bed-fbb8-7db5-84f5-b2a022265d82",
+              "query_start_seconds": 77.4, "query_end_seconds": 258.4,
+              "match_start_seconds": 2.4, "match_end_seconds": 183.4,
+              "score": 2500, "match_percentage": 0.945, "time_factor": 1.000}]}
+```
+
+`query_*` is the time in the recording and `match_*` is the time in the track. A track
+played twice in one recording gives two entries. A track found nowhere publishes no
+message (only a log line), so every `ok` message has at least one match. Errors are
+`{"status":"error","resource_id":...,"error":"..."}`.
+
+Delivery is at least once, and a re-stored track can be backfilled again, so the consumer
+deduplicates by `(recording_id, resource_id, query_start_seconds)`. To backfill an older
+track, add a request to `panako.backfill.request` by hand. Tracks stored through the HTTP
+API (`/store`, `/store/url`, `/store/fingerprints`) add no request.
 
 ### `panako-store-requests` — store by URL
 

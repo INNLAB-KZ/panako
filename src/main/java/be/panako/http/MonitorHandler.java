@@ -146,17 +146,11 @@ public class MonitorHandler implements HttpHandler {
 	static List<QueryResult> monitorWithAbsoluteTimes(Strategy strategy, String filePath,
 													  int stepSize, int overlap) throws IOException {
 		double totalDuration = getAudioDuration(filePath);
-		int actualStep = stepSize - overlap;
 		int maxResults = Config.getInt(Key.NUMBER_OF_QUERY_RESULTS);
-		int parallelism = Config.getInt(Key.MONITOR_PARALLEL_WINDOWS);
 
 		// Pass 1: coarse scan
-		List<QueryResult> pass1Results;
-		if (parallelism <= 1) {
-			pass1Results = monitorSequential(strategy, filePath, stepSize, actualStep, maxResults, totalDuration);
-		} else {
-			pass1Results = monitorParallel(strategy, filePath, stepSize, actualStep, maxResults, totalDuration, parallelism);
-		}
+		List<QueryResult> pass1Results = scanWindows(strategy, new AudioWindows(filePath),
+				0, totalDuration, stepSize, overlap);
 
 		// Find gaps — time ranges not covered by any match
 		// Skip pass 2 if pass 1 found nothing (no point scanning entire file again)
@@ -275,36 +269,85 @@ public class MonitorHandler implements HttpHandler {
 		return gaps;
 	}
 
-	private static List<QueryResult> monitorSequential(Strategy strategy, String filePath,
-			int stepSize, int actualStep, int maxResults, double totalDuration) throws IOException {
-		List<QueryResult> allResults = new ArrayList<>();
-		// Defense-in-depth: even if totalDuration is wrong, stop as soon as ffmpeg
-		// returns a near-empty chunk (i.e. we walked past real EOF).
-		long minChunkBytes = minChunkBytesForStep(1);
+	/**
+	 * Source of one monitor window. Implementations return results with absolute
+	 * times in the recording, or {@code null} when the window lies past the end of
+	 * the audio and the scan should stop.
+	 */
+	interface WindowQuerier {
+		List<QueryResult> query(Strategy strategy, int offsetSec, int durationSec, int maxResults)
+				throws IOException;
+	}
 
-		for (int t = 0; t + stepSize < totalDuration; t += actualStep) {
-			Path chunk = extractAudioChunk(filePath, t, stepSize);
+	/** Cuts each window from the audio file with ffmpeg. */
+	static final class AudioWindows implements WindowQuerier {
+		private final String filePath;
+		// Defense-in-depth: even if the duration is wrong, stop as soon as ffmpeg
+		// returns a near-empty chunk (i.e. we walked past real EOF).
+		private final long minChunkBytes = minChunkBytesForStep(1);
+
+		AudioWindows(String filePath) {
+			this.filePath = filePath;
+		}
+
+		@Override
+		public List<QueryResult> query(Strategy strategy, int offsetSec, int durationSec, int maxResults)
+				throws IOException {
+			Path chunk = extractAudioChunk(filePath, offsetSec, durationSec);
 			try {
 				long sz = Files.size(chunk);
 				if (sz < minChunkBytes) {
-					LOG.info("EOF detected at t=" + t + "s (chunk=" + sz + "B) — stopping monitor loop");
-					break;
+					LOG.info("EOF detected at t=" + offsetSec + "s (chunk=" + sz + "B)");
+					return null;
 				}
 				CollectingResultHandler handler = new CollectingResultHandler();
 				strategy.query(chunk.toAbsolutePath().toString(), maxResults, new HashSet<>(), handler);
-
-				for (QueryResult r : handler.results) {
-					allResults.add(new QueryResult(
-							r.queryPath, r.queryStart + t, r.queryStop + t,
-							r.refPath, r.refIdentifier, r.refStart, r.refStop,
-							r.score, r.timeFactor, r.frequencyFactor,
-							r.percentOfSecondsWithMatches));
-				}
+				return shift(handler.results, offsetSec);
 			} finally {
 				try { Files.deleteIfExists(chunk); } catch (IOException ignored) {}
 			}
 		}
+	}
 
+	/** Moves window-relative query times to absolute times in the recording. */
+	static List<QueryResult> shift(List<QueryResult> results, double offsetSec) {
+		List<QueryResult> shifted = new ArrayList<>(results.size());
+		for (QueryResult r : results) {
+			shifted.add(new QueryResult(
+					r.queryPath, r.queryStart + offsetSec, r.queryStop + offsetSec,
+					r.refPath, r.refIdentifier, r.refStart, r.refStop,
+					r.score, r.timeFactor, r.frequencyFactor,
+					r.percentOfSecondsWithMatches));
+		}
+		return shifted;
+	}
+
+	/**
+	 * Scans {@code [startSec, endSec)} with overlapping windows. A window is queried
+	 * only when it ends before {@code endSec}, as in the original monitor loop.
+	 */
+	static List<QueryResult> scanWindows(Strategy strategy, WindowQuerier windows,
+			int startSec, double endSec, int stepSize, int overlap) throws IOException {
+		int actualStep = stepSize - overlap;
+		int maxResults = Config.getInt(Key.NUMBER_OF_QUERY_RESULTS);
+		int parallelism = Config.getInt(Key.MONITOR_PARALLEL_WINDOWS);
+		if (parallelism <= 1) {
+			return monitorSequential(strategy, windows, startSec, endSec, stepSize, actualStep, maxResults);
+		}
+		return monitorParallel(windows, startSec, endSec, stepSize, actualStep, maxResults, parallelism);
+	}
+
+	private static List<QueryResult> monitorSequential(Strategy strategy, WindowQuerier windows,
+			int startSec, double endSec, int stepSize, int actualStep, int maxResults) throws IOException {
+		List<QueryResult> allResults = new ArrayList<>();
+		for (int t = startSec; t + stepSize < endSec; t += actualStep) {
+			List<QueryResult> results = windows.query(strategy, t, stepSize, maxResults);
+			if (results == null) {
+				LOG.info("Stopping monitor loop at t=" + t + "s");
+				break;
+			}
+			allResults.addAll(results);
+		}
 		return allResults;
 	}
 
@@ -319,21 +362,20 @@ public class MonitorHandler implements HttpHandler {
 		return 44L + (long) sampleRate * 2L * seconds;
 	}
 
-	private static List<QueryResult> monitorParallel(Strategy strategy, String filePath,
-			int stepSize, int actualStep, int maxResults, double totalDuration, int parallelism) throws IOException {
+	private static List<QueryResult> monitorParallel(WindowQuerier windows, int startSec, double endSec,
+			int stepSize, int actualStep, int maxResults, int parallelism) throws IOException {
 		List<Integer> offsets = new ArrayList<>();
-		for (int t = 0; t + stepSize < totalDuration; t += actualStep) {
+		for (int t = startSec; t + stepSize < endSec; t += actualStep) {
 			offsets.add(t);
 		}
 
 		List<QueryResult> allResults = Collections.synchronizedList(new ArrayList<>());
 		ExecutorService executor = Executors.newFixedThreadPool(parallelism);
 
-		// Defense-in-depth: if a chunk comes back near-empty we treat that as past-EOF
-		// and signal all in-flight / pending tasks to bail out. Without this, a wildly
-		// inflated container duration would still cost us thousands of useless ffmpeg
-		// extractions before the loop terminates naturally.
-		final long minChunkBytes = minChunkBytesForStep(1);
+		// Defense-in-depth: if a window lies past EOF we signal all in-flight / pending
+		// tasks to bail out. Without this, a wildly inflated container duration would
+		// still cost us thousands of useless ffmpeg extractions before the loop
+		// terminates naturally.
 		final java.util.concurrent.atomic.AtomicBoolean eofReached =
 				new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -343,33 +385,17 @@ public class MonitorHandler implements HttpHandler {
 				final int offset = t;
 				futures.add(executor.submit(() -> {
 					if (eofReached.get()) return;
-					Path chunk = null;
 					try {
-						chunk = extractAudioChunk(filePath, offset, stepSize);
-						long sz = Files.size(chunk);
-						if (sz < minChunkBytes) {
+						List<QueryResult> results = windows.query(new OlafStrategy(), offset, stepSize, maxResults);
+						if (results == null) {
 							if (eofReached.compareAndSet(false, true)) {
-								LOG.info("EOF detected at t=" + offset + "s (chunk=" + sz + "B) — short-circuiting remaining windows");
+								LOG.info("Short-circuiting remaining windows after t=" + offset + "s");
 							}
 							return;
 						}
-						Strategy localStrategy = new OlafStrategy();
-						CollectingResultHandler handler = new CollectingResultHandler();
-						localStrategy.query(chunk.toAbsolutePath().toString(), maxResults, new HashSet<>(), handler);
-
-						for (QueryResult r : handler.results) {
-							allResults.add(new QueryResult(
-									r.queryPath, r.queryStart + offset, r.queryStop + offset,
-									r.refPath, r.refIdentifier, r.refStart, r.refStop,
-									r.score, r.timeFactor, r.frequencyFactor,
-									r.percentOfSecondsWithMatches));
-						}
+						allResults.addAll(results);
 					} catch (IOException e) {
 						throw new CompletionException("Failed to process window at offset " + offset, e);
-					} finally {
-						if (chunk != null) {
-							try { Files.deleteIfExists(chunk); } catch (IOException ignored) {}
-						}
 					}
 				}));
 			}
@@ -602,6 +628,17 @@ public class MonitorHandler implements HttpHandler {
 
 	static String buildResponseJson(Strategy strategy, List<QueryResult> results,
 									String recordingPath, long processingTimeMs) {
+		return buildResponseJson(computeMergedMatches(strategy, results, recordingPath),
+				recordingPath, processingTimeMs);
+	}
+
+	/**
+	 * Merges window hits into accepted tracks: clusters per track, optional boundary
+	 * refinement (needs {@code recordingPath}), then the score and percentage filter.
+	 * Sorted by query start.
+	 */
+	static List<MergedMatch> computeMergedMatches(Strategy strategy, List<QueryResult> results,
+												  String recordingPath) {
 		// Group by identifier
 		Map<String, List<QueryResult>> byId = new LinkedHashMap<>();
 		for (QueryResult r : results) {
@@ -681,7 +718,11 @@ public class MonitorHandler implements HttpHandler {
 
 		// Sort by query start time
 		merged.sort(Comparator.comparingDouble(mm -> mm.queryStart));
+		return merged;
+	}
 
+	/** Renders accepted tracks from {@link #computeMergedMatches} and the waveform (when {@code recordingPath} is set). */
+	static String buildResponseJson(List<MergedMatch> merged, String recordingPath, long processingTimeMs) {
 		StringBuilder json = new StringBuilder();
 		json.append("{");
 		json.append("\"status\":\"ok\",");

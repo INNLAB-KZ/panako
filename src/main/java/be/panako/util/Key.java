@@ -524,6 +524,69 @@ public enum Key{
 	 */
 	PANAKO_CLICKHOUSE_URL("jdbc:ch://localhost:8123/default"),
 
+	/**
+	 * Store fingerprints of unrecognized parts of monitored recordings, so refine can
+	 * work without audio and new catalog tracks can be matched later.
+	 */
+	UNMATCHED_ENABLED("FALSE"),
+
+	/**
+	 * ClickHouse JDBC URL that holds {@code olaf_unmatched_hot} and
+	 * {@code olaf_unmatched_cold}. These tables live on one server only and are not
+	 * replicated, so point every worker at that server. Empty disables the feature.
+	 */
+	UNMATCHED_CLICKHOUSE_URL(""),
+
+	/** Shortest unrecognized gap, in seconds, whose fingerprints are stored. */
+	UNMATCHED_MIN_GAP_SECONDS(10),
+
+	/**
+	 * Where refine workers read the recording: {@code AUDIO} always downloads it;
+	 * {@code AUTO} uses stored unmatched fingerprints and falls back to audio when
+	 * none are stored.
+	 */
+	REFINE_SOURCE("AUDIO"),
+
+	/**
+	 * After a Redis store with status {@code ok}, publish a backfill request for the new
+	 * track, and consume backfill requests: find the track in the cold unmatched
+	 * fingerprints and publish where it played. Needs the unmatched storage.
+	 */
+	BACKFILL_ENABLED("FALSE"),
+
+	/**
+	 * What a backfill-enabled worker does: {@code BOTH} publishes requests after store
+	 * and consumes them; {@code PUBLISH} only publishes (the store worker);
+	 * {@code CONSUME} only consumes and subscribes to no other stream, so a slow
+	 * backfill never delays store requests.
+	 */
+	BACKFILL_ROLE("BOTH"),
+
+	/** Redis stream of backfill requests ({@code resource_id}, {@code isrc}, {@code filename}, {@code audio_url}). */
+	BACKFILL_REQUEST_STREAM("panako.backfill.request"),
+
+	/** Redis stream of backfill results. */
+	BACKFILL_RESPONSE_STREAM("panako.backfill.response"),
+
+	/**
+	 * A backfill worker collects requests for up to this many seconds after the first
+	 * one was published, then searches cold once for all of them. 0 searches per request.
+	 */
+	BACKFILL_BATCH_SECONDS(900),
+
+	/** A batch is searched as soon as it holds this many requests. */
+	BACKFILL_BATCH_SIZE(50),
+
+	/**
+	 * Neighbouring hashes searched per track print in backfill (OLAF_QUERY_RANGE for
+	 * backfill). Every neighbour multiplies the cold rows read; a whole track has
+	 * enough exact hits to be found without them.
+	 */
+	BACKFILL_QUERY_RANGE(1),
+
+	/** Cold hits of one hash above this count are ignored as noise (silence, tones). */
+	BACKFILL_MAX_HITS_PER_HASH(200),
+
 
 	///////////////////Kafka config
 

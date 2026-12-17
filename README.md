@@ -215,6 +215,15 @@ permission for `EVAL`, `XPENDING`, `XCLAIM`, and `XAUTOCLAIM`, in addition to th
 stream commands. Connection pools allow at least three connections for processing,
 result publication, and heartbeat.
 
+**Priority Stage 1 (opt-in).** With `PANAKO_PRIORITY_ENABLED=true` (default `false`), a
+`stage1` worker that handles monitor (`KAFKA_MODE` `ALL` or `MONITOR`) creates the group on
+`PANAKO_PRIORITY_REQUEST_STREAM` (default `panako.monitor.priority.request`, `XGROUP CREATE ... 0 MKSTREAM`)
+and, before every read of the regular queue, polls the priority stream without `BLOCK`
+(stale entries via `XAUTOCLAIM` first, then fresh). Entries have the same format as
+`panako.monitor.request`; the response goes to `panako.monitor.response` and the ACK to the
+priority stream. `BLOCK` applies only to the regular queue. Containers with the flag unset/false,
+`refine` workers and `STORE`-only workers never touch the priority stream.
+
 This limit is per Redis worker, not per JVM: `REDIS_WORKER_THREADS`, both worker modes,
 Kafka consumers, and HTTP requests can add concurrent tasks. With one Redis worker,
 `MONITOR_PARALLEL_WINDOWS=2` permits two window tasks for that worker. Delivery remains

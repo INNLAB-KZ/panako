@@ -30,6 +30,26 @@ can miss brief spikes; use it as a diagnostic, not a guaranteed memory bound. In
 logs for failed windows/database queries even when an older build returns success.
 Keep production configuration, credentials, audio, and result artifacts outside Git.
 
+## Refine source comparison
+
+`RefineSourceProbe` compares the two refine sources on one recording and one set of
+segments. It writes nothing to Redis or to the unmatched tables. `audio` cuts each
+segment with ffmpeg and runs the monitor, like `REFINE_SOURCE=AUDIO`. `prints` extracts
+the segment fingerprints the way Stage-1 stores gaps and scans them with the same windows,
+like `REFINE_SOURCE=AUTO`. Use the refine window settings (`MONITOR_STEP_SIZE=30`,
+`MONITOR_OVERLAP=10`) and the same catalog for both sources:
+
+```sh
+javac --release 11 -cp candidate.jar -d classes RefineSourceProbe.java
+MONITOR_STEP_SIZE=30 MONITOR_OVERLAP=10 OLAF_STORAGE=CLICKHOUSE OLAF_CLICKHOUSE_URL=... \
+  java -Xmx3584m --add-opens=java.base/java.nio=ALL-UNNAMED -cp classes:candidate.jar \
+  be.panako.http.RefineSourceProbe recording.m4a "120-400,1500-1800" rec1
+```
+
+Each run writes `rec1.audio.json`, `rec1.prints.json` and `rec1.tsv`. Every TSV line is
+one track: prefix, identifier, `both|audio_only|prints_only`, then start and end for each
+source and the score for each source. The last stdout line gives track counts and timings.
+
 ## Recorded checks
 
 - [2026-09-24: production baseline vs candidate](reports/2026-09-24.md)

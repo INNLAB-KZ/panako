@@ -62,6 +62,11 @@ public class OlafStorageClickHouse implements OlafStorage {
 	}
 
 	private Connection getConnection() throws SQLException {
+		return DriverManager.getConnection(jdbcUrl, connectionProperties());
+	}
+
+	/** JDBC timeouts and socket settings shared by every OLAF ClickHouse connection. */
+	static Properties connectionProperties() {
 		Properties properties = new Properties();
 		// JDBC v2 defaults socket_timeout to zero (unbounded). Thread interruption
 		// does not unblock a stalled HTTP response body, pinning a worker forever.
@@ -75,7 +80,7 @@ public class OlafStorageClickHouse implements OlafStorage {
 		// Zero leaves sizing to the OS in the driver's Apache HTTP transport.
 		properties.setProperty("socket_rcvbuf", "0");
 		properties.setProperty("socket_sndbuf", "0");
-		return DriverManager.getConnection(jdbcUrl, properties);
+		return properties;
 	}
 
 	/** Open a connection with the same timeouts as storage queries. The caller closes it. */
@@ -103,7 +108,7 @@ public class OlafStorageClickHouse implements OlafStorage {
 					") ENGINE = ReplacingMergeTree() " +
 					"ORDER BY resource_id");
 
-			LOG.info("ClickHouse schema initialized at " + jdbcUrl);
+			LOG.info("ClickHouse schema initialized at " + redactJdbcUrl(jdbcUrl));
 		} catch (SQLException e) {
 			LOG.log(Level.SEVERE, "Failed to initialize ClickHouse schema", e);
 			throw new RuntimeException("ClickHouse init failed: " + e.getMessage(), e);
@@ -466,5 +471,11 @@ public class OlafStorageClickHouse implements OlafStorage {
 		} catch (SQLException e) {
 			LOG.log(Level.SEVERE, "Failed to clear tables", e);
 		}
+	}
+	/** Drops the query string (user, password and other options) before logging a JDBC URL. */
+	static String redactJdbcUrl(String url) {
+		if (url == null) return null;
+		int q = url.indexOf('?');
+		return q < 0 ? url : url.substring(0, q) + "?<redacted>";
 	}
 }

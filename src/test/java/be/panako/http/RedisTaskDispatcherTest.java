@@ -193,4 +193,92 @@ class RedisTaskDispatcherTest {
         dispatcher.processNext((j, stream, entry) -> assertEquals(0, j.xpending("other", GROUP).getTotal()));
         dispatcher.processNext((j, stream, entry) -> assertEquals("other", stream));
     }
+
+    private static final String PRIORITY = "jobs.priority";
+
+    private void priorityGroup(Jedis j) {
+        j.xgroupCreate(PRIORITY, GROUP, new StreamEntryID(0, 0), true);
+    }
+
+    @Test
+    void priorityIsProcessedBeforeRegularAndAckedOnItsOwnStream() {
+        StreamEntryID regular, urgent;
+        try (Jedis j = pool.getResource()) {
+            priorityGroup(j);
+            regular = enqueue(j);
+            urgent = j.xadd(PRIORITY, StreamEntryID.NEW_ENTRY, Map.of("value", "urgent"));
+        }
+        RedisTaskDispatcher d = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), PRIORITY, 300, 10);
+        java.util.List<String> order = new java.util.ArrayList<>();
+        RedisTaskDispatcher.Handler h = (j, stream, entry) -> order.add(stream + ":" + entry.getID());
+        assertTrue(d.processNext(h));
+        assertTrue(d.processNext(h));
+        assertFalse(d.processNext(h));
+        assertEquals(List.of(PRIORITY + ":" + urgent, STREAM + ":" + regular), order);
+        try (Jedis j = pool.getResource()) {
+            assertEquals(0, j.xpending(PRIORITY, GROUP).getTotal());
+            assertEquals(0, j.xpending(STREAM, GROUP).getTotal());
+        }
+    }
+
+    @Test
+    void emptyPriorityFallsBackToRegularQueue() {
+        try (Jedis j = pool.getResource()) { priorityGroup(j); enqueue(j); }
+        RedisTaskDispatcher d = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), PRIORITY, 300, 10);
+        java.util.List<String> streams = new java.util.ArrayList<>();
+        assertTrue(d.processNext((j, stream, entry) -> streams.add(stream)));
+        assertEquals(List.of(STREAM), streams);
+    }
+
+    @Test
+    void priorityReadDoesNotBlock() {
+        try (Jedis j = pool.getResource()) { priorityGroup(j); }
+        // Regular block is 1s; an empty cycle must cost one regular block, not two.
+        RedisTaskDispatcher d = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), PRIORITY, 300, 1000);
+        long t0 = System.nanoTime();
+        assertFalse(d.processNext((j, s, e) -> { }));
+        assertTrue((System.nanoTime() - t0) / 1_000_000 < 1800);
+    }
+
+    @Test
+    void staleReclaimedPriorityEntryComesBeforeFreshRegular() throws Exception {
+        StreamEntryID stale;
+        try (Jedis j = pool.getResource()) {
+            priorityGroup(j);
+            stale = j.xadd(PRIORITY, StreamEntryID.NEW_ENTRY, Map.of("value", "stale"));
+            j.xreadGroup(GROUP, "dead", XReadGroupParams.xReadGroupParams().count(1),
+                    Map.of(PRIORITY, StreamEntryID.XREADGROUP_UNDELIVERED_ENTRY));
+            enqueue(j);
+        }
+        Thread.sleep(200);
+        RedisTaskDispatcher d = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), PRIORITY, 150, 10);
+        java.util.List<String> order = new java.util.ArrayList<>();
+        assertTrue(d.processNext((j, stream, entry) -> order.add(stream + ":" + entry.getID())));
+        assertEquals(List.of(PRIORITY + ":" + stale), order);
+        try (Jedis j = pool.getResource()) { assertEquals(0, j.xpending(PRIORITY, GROUP).getTotal()); }
+    }
+
+    @Test
+    void withoutPriorityStreamItIsNeverTouched() {
+        try (Jedis j = pool.getResource()) { enqueue(j); }
+        RedisTaskDispatcher d = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), null, 300, 10);
+        assertTrue(d.processNext((j, s, e) -> { }));
+        try (Jedis j = pool.getResource()) { assertFalse(j.exists(PRIORITY)); }
+    }
+    @Test
+    void missingPriorityGroupDoesNotStallRegularQueueAndIsRecreated() {
+        // No priority group: XREADGROUP on it fails with NOGROUP.
+        try (Jedis j = pool.getResource()) { enqueue(j); }
+        RedisTaskDispatcher d = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), PRIORITY, 300, 10);
+        java.util.List<String> streams = new java.util.ArrayList<>();
+        assertTrue(d.processNext((j, stream, entry) -> streams.add(stream)));
+        assertEquals(List.of(STREAM), streams);
+        try (Jedis j = pool.getResource()) {
+            assertTrue(j.exists(PRIORITY));
+            j.xadd(PRIORITY, StreamEntryID.NEW_ENTRY, Map.of("value", "urgent"));
+        }
+        streams.clear();
+        assertTrue(d.processNext((j, stream, entry) -> streams.add(stream)));
+        assertEquals(List.of(PRIORITY), streams);
+    }
 }
