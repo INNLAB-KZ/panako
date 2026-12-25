@@ -229,7 +229,10 @@ public class PanakoHttpServer {
 			//   refine           — N workers on refine topics
 			//   both             — N stage1 workers + N refine workers in the same JVM
 			//                      (each pool uses its own consumer group → no contention)
-			if (Config.getBoolean(Key.KAFKA_ENABLED)) {
+			if (Config.getBoolean(Key.KAFKA_ENABLED)
+					&& PanakoKafkaWorker.MODE_DEVICE.equals(PanakoKafkaWorker.resolveWorkerMode())) {
+				System.out.println("  Kafka: not started, PANAKO_WORKER_MODE=device uses Redis Streams only");
+			} else if (Config.getBoolean(Key.KAFKA_ENABLED)) {
 				int workerCount = Config.getInt(Key.KAFKA_WORKER_THREADS);
 				String workerMode = PanakoKafkaWorker.resolveWorkerMode();
 				String[] pools = workerMode.equals(PanakoKafkaWorker.MODE_BOTH)

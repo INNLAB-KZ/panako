@@ -74,6 +74,9 @@ public class PanakoKafkaWorker implements Runnable {
 	 *  inside the same JVM. A single {@link PanakoKafkaWorker} instance is always
 	 *  one concrete mode — never "both". */
 	public static final String MODE_BOTH = "both";
+	/** Redis Streams only: fingerprint chunks from listening boxes ({@code panako.device.request}).
+	 *  Kafka workers are not started in this mode. */
+	public static final String MODE_DEVICE = "device";
 
 	/** Dedicated topics/group for refine mode. Kept as constants (not Key entries)
 	 *  so we don't need to touch upstream {@code be.panako.util.Key}. */
@@ -106,7 +109,7 @@ public class PanakoKafkaWorker implements Runnable {
 	/**
 	 * Resolve {@code PANAKO_WORKER_MODE} from env var / system property.
 	 * Returns a lowercased, validated mode — defaults to {@link #MODE_STAGE1}.
-	 * Possible values: {@link #MODE_STAGE1}, {@link #MODE_REFINE}, {@link #MODE_BOTH}.
+	 * Possible values: {@link #MODE_STAGE1}, {@link #MODE_REFINE}, {@link #MODE_BOTH}, {@link #MODE_DEVICE}.
 	 */
 	private static String getEnvOrDefault(String name, String defaultValue) {
 		String val = System.getProperty(name);
@@ -121,7 +124,8 @@ public class PanakoKafkaWorker implements Runnable {
 		if (raw == null) return MODE_STAGE1;
 		String normalized = raw.trim().toLowerCase();
 		if (normalized.isEmpty()) return MODE_STAGE1;
-		if (!normalized.equals(MODE_STAGE1) && !normalized.equals(MODE_REFINE) && !normalized.equals(MODE_BOTH)) {
+		if (!normalized.equals(MODE_STAGE1) && !normalized.equals(MODE_REFINE) && !normalized.equals(MODE_BOTH)
+				&& !normalized.equals(MODE_DEVICE)) {
 			LOG.warning("Unknown PANAKO_WORKER_MODE='" + raw + "' — falling back to '" + MODE_STAGE1 + "'");
 			return MODE_STAGE1;
 		}
