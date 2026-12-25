@@ -66,12 +66,16 @@ public class PanakoRedisStreamWorker implements Runnable {
 	public static final String MODE_STAGE1 = PanakoKafkaWorker.MODE_STAGE1;
 	public static final String MODE_REFINE = PanakoKafkaWorker.MODE_REFINE;
 	public static final String MODE_BOTH = PanakoKafkaWorker.MODE_BOTH;
+	public static final String MODE_DEVICE = PanakoKafkaWorker.MODE_DEVICE;
 
 	private static final String DEFAULT_GROUP = "panako-workers";
 	private static final String DEFAULT_PRIORITY_REQUEST_STREAM = "panako.monitor.priority.request";
 	private static final String REFINE_GROUP = "panako-worker-refine";
 	private static final String REFINE_REQUEST_STREAM = "panako.monitor.refine.request";
 	private static final String REFINE_RESPONSE_STREAM = "panako.monitor.refine.response";
+	private static final String DEVICE_GROUP = "panako-device-workers";
+	private static final String DEFAULT_DEVICE_REQUEST_STREAM = "panako.device.request";
+	private static final String DEFAULT_DEVICE_RESPONSE_STREAM = "panako.device.response";
 	/** Stream for olaf_metadata patch operations (rename, etc) — kept separate from
 	 *  the indexing path so patches don't compete with audio downloads/fingerprinting. */
 	private static final String DEFAULT_PATCH_REQUEST_STREAM = "panako-store-patch";
@@ -90,6 +94,9 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final String monitorResultStream;
 	private final String patchRequestStream;
 	private final String patchResultStream;
+	/** Listening-box chunks; empty string unless {@code workerMode} is {@link #MODE_DEVICE}. */
+	private final String deviceRequestStream;
+	private final String deviceResponseStream;
 
 	private final List<String> subscribedStreams;
 	/** Urgent Stage-1 stream; empty string when this worker does not handle priority. */
@@ -144,7 +151,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 				&& "AUTO".equalsIgnoreCase(Config.get(Key.REFINE_SOURCE).trim())
 				&& UnmatchedFingerprints.enabledInConfig();
 		String kafkaMode = Config.get(Key.KAFKA_MODE).toUpperCase();
-		this.backfillEnabled = !this.workerMode.equals(MODE_REFINE)
+		this.backfillEnabled = !this.workerMode.equals(MODE_REFINE) && !this.workerMode.equals(MODE_DEVICE)
 				&& (kafkaMode.equals("ALL") || kafkaMode.equals("STORE"))
 				&& Config.getBoolean(Key.BACKFILL_ENABLED)
 				&& UnmatchedFingerprints.enabledInConfig();
@@ -158,7 +165,21 @@ public class PanakoRedisStreamWorker implements Runnable {
 				? (unmatchedOverride != null ? unmatchedOverride : UnmatchedFingerprints.fromConfig()) : null;
 
 		String mode = Config.get(Key.KAFKA_MODE).toUpperCase();
-		if (this.workerMode.equals(MODE_REFINE)) {
+		boolean device = this.workerMode.equals(MODE_DEVICE);
+		this.deviceRequestStream = device
+				? getEnvOrDefault("PANAKO_DEVICE_REQUEST_STREAM", DEFAULT_DEVICE_REQUEST_STREAM) : "";
+		this.deviceResponseStream = device
+				? getEnvOrDefault("PANAKO_DEVICE_RESPONSE_STREAM", DEFAULT_DEVICE_RESPONSE_STREAM) : "";
+		if (device) {
+			// Fingerprint chunks only: no store, patch, monitor or backfill streams.
+			this.storeRequestStream = "";
+			this.storeResultStream = "";
+			this.monitorRequestStream = "";
+			this.monitorResultStream = "";
+			this.patchRequestStream = "";
+			this.patchResultStream = "";
+			this.groupId = getEnvOrDefault("PANAKO_DEVICE_GROUP_ID", DEVICE_GROUP);
+		} else if (this.workerMode.equals(MODE_REFINE)) {
 			this.storeRequestStream = "";
 			this.storeResultStream = "";
 			this.monitorRequestStream = REFINE_REQUEST_STREAM;
@@ -177,7 +198,9 @@ public class PanakoRedisStreamWorker implements Runnable {
 		}
 
 		List<String> streams = new ArrayList<>();
-		if (this.workerMode.equals(MODE_REFINE)) {
+		if (device) {
+			streams.add(deviceRequestStream);
+		} else if (this.workerMode.equals(MODE_REFINE)) {
 			streams.add(monitorRequestStream);
 		} else if (backfillConsume && !backfillPublish) {
 			// Dedicated backfill worker: a slow cold search never holds up store requests.
@@ -326,6 +349,10 @@ public class PanakoRedisStreamWorker implements Runnable {
 		if (body == null) body = fields.getOrDefault("payload", "");
 		String key = fields.get("key");
 
+		if (!deviceRequestStream.isEmpty() && stream.equals(deviceRequestStream)) {
+			handleDeviceChunk(key, body);
+			return;
+		}
 		try {
 			if (stream.equals(storeRequestStream)) {
 				handleStoreRequest(key, body);
@@ -500,6 +527,32 @@ public class PanakoRedisStreamWorker implements Runnable {
 				try { Files.deleteIfExists(audioFile); } catch (IOException ignored) {}
 			}
 		}
+	}
+
+	/**
+	 * A listening-box chunk: monitor windows over the fingerprints in the request, no download and
+	 * no storage writes. The response is keyed by {@code chunk_id}. A failed publication is thrown,
+	 * so the message is not acknowledged and is delivered again.
+	 */
+	private void handleDeviceChunk(String key, String body) {
+		DeviceChunks.Chunk chunk;
+		try {
+			chunk = DeviceChunks.parse(body);
+		} catch (IllegalArgumentException e) {
+			LOG.warning("Redis device chunk rejected (key=" + key + "): " + e.getMessage());
+			send(deviceResponseStream, key, DeviceChunks.error(body, e.getMessage()));
+			return;
+		}
+		String json;
+		try {
+			json = DeviceChunks.recognize(strategy, chunk);
+		} catch (Exception e) {
+			LOG.log(Level.SEVERE, "Redis device chunk failed: " + chunk.chunkId, e);
+			send(deviceResponseStream, chunk.chunkId, DeviceChunks.error(body, e.getMessage()));
+			return;
+		}
+		send(deviceResponseStream, chunk.chunkId, json);
+		LOG.info("Redis device chunk " + chunk.chunkId + ": " + chunk.prints.size() + " prints");
 	}
 
 	private void handleMonitorRequest(String key, String body) {

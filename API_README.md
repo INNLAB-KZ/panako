@@ -770,6 +770,7 @@ When `REDIS_ENABLED=true`, workers also consume tasks from Redis Streams instead
 | `panako-store-patch` | `panako-store-patch-results` | Patch `olaf_metadata` rows without re-fingerprinting (rename, etc) |
 | `panako.monitor.request` | `panako.monitor.response` | Monitor long audio for multiple matches |
 | `panako.monitor.refine.request` | `panako.monitor.refine.response` | Stage 3 refine (dedicated pool, `PANAKO_WORKER_MODE=refine`) |
+| `panako.device.request` | `panako.device.response` | Listening-box fingerprint chunks (dedicated pool, `PANAKO_WORKER_MODE=device`) |
 
 Priority Stage 1 is opt-in per container: `PANAKO_PRIORITY_ENABLED` (`true`/`false`, default `false`)
 and `PANAKO_PRIORITY_REQUEST_STREAM` (default `panako.monitor.priority.request`). When true, a
@@ -795,6 +796,55 @@ When configured for `cdn-broadcast.ozenx.io` and
 `https://hel1.your-objectstorage.com/broadcast`, path and query are preserved. URL logs omit query
 parameters. Both `panako.monitor.request` and `panako.monitor.refine.request` use this shared
 download path.
+
+### Listening-box chunks (`PANAKO_WORKER_MODE=device`)
+
+Listening boxes compute OLAF fingerprints themselves and send them to the backend, which
+forwards chunks of one to two minutes. A `device` worker reads only `panako.device.request`
+(consumer group `panako-device-workers`) and answers on `panako.device.response`. It scans the
+chunk with the same monitor windows (`MONITOR_STEP_SIZE`/`MONITOR_OVERLAP`), cluster merge and
+`MONITOR_MIN_SCORE`/`MONITOR_MIN_PERCENTAGE` filter as a recording. There is no download, no
+waveform, no second pass or boundary refinement, and nothing is written to storage (no store,
+no unmatched hot or cold tables), so a read-only ClickHouse user is enough. Kafka workers are
+not started in this mode, and priority and backfill streams are ignored.
+
+A chunk shorter than one window is scanned as one window over the whole chunk. When the last
+full monitor window ends before the chunk does, one more window aligned to the chunk end is
+scanned, so the tail is never skipped.
+
+| Variable | Default | Description |
+|---|---|---|
+| `PANAKO_DEVICE_REQUEST_STREAM` | `panako.device.request` | Request stream |
+| `PANAKO_DEVICE_RESPONSE_STREAM` | `panako.device.response` | Response stream |
+| `PANAKO_DEVICE_GROUP_ID` | `panako-device-workers` | Consumer group |
+
+Request (`key` = `chunk_id`):
+
+```json
+{"chunk_id":"019f…","recording_id":"019f…","device_id":"019f…","offset_seconds":120.0,
+ "prints":[[2999046813,0],[1925314461,12]]}
+```
+
+- `chunk_id` is required. `recording_id`, `device_id` and `offset_seconds` are optional and
+  echoed unchanged; the worker does not use them.
+- `prints` is required: `[hash, t1]` pairs, `hash` in `0…2^34-1`, `t1` the OLAF block (8 ms)
+  counted from the start of the chunk, in any order. An empty array gives an empty result.
+
+Response (`key` = `chunk_id`): the request ids, `duration_seconds` (last `t1` + 1 block),
+`prints_count`, `"source":"device"`, then the monitor fields. `query_*_seconds` are relative to
+the chunk start; `waveform` is always empty.
+
+```json
+{"chunk_id":"019f…","recording_id":"019f…","device_id":"019f…","offset_seconds":120.0,
+ "duration_seconds":90.000,"prints_count":5321,"source":"device","status":"ok",
+ "processing_time_ms":812,"unique_tracks_count":1,"matches":[{"identifier":123,"isrc":"KZ…",
+ "query_start_seconds":20.0,"query_end_seconds":75.0,"match_start_seconds":0.0,
+ "match_end_seconds":55.0,"score":410,"windows":[…],…}],"waveform":[]}
+```
+
+Error: `{"status":"error","chunk_id":…,"recording_id":…,"device_id":…,"offset_seconds":…,
+"source":"device","error":"…"}`. A malformed request gets an error and is acknowledged. If the
+response cannot be published, the message is not acknowledged and is delivered again.
 
 ### Unmatched fingerprints
 
