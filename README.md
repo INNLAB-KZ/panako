@@ -141,7 +141,7 @@ the `PANAKO_WORKER_MODE` env var:
 | `stage1` *(default)* | `panako.monitor.request` → `panako.monitor.response` (+ store topics if `KAFKA_MODE=ALL\|STORE`) | `panako` (or `KAFKA_GROUP_ID`) |
 | `refine` | `panako.monitor.refine.request` → `panako.monitor.refine.response` | `panako-worker-refine` |
 | `both` | Both pools at once — one stage1 consumer + one refine consumer in the same JVM | `panako` **and** `panako-worker-refine` (one consumer each) |
-| `device` | Redis Streams only: `panako.device.request` → `panako.device.response` (listening-box fingerprint chunks, no audio, no storage writes; see `API_README.md`). Kafka workers are not started | `panako-device-workers` |
+| `device` | Redis Streams only. Recognizes box chunks on `panako.device.request` → `panako.device.response` and compares prints with known tracks on `panako.device.compare.request` → `panako.device.compare.response`. Both run without audio or storage writes. See [API_README.md](API_README.md#post-apiv1comparefingerprints) | `panako-device-workers` |
 
 Request/response JSON schemas are identical across modes — only the topic names
 and consumer group differ. All three modes can coexist in the same cluster;

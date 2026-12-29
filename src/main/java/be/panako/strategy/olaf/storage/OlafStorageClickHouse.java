@@ -298,6 +298,17 @@ public class OlafStorageClickHouse implements OlafStorage {
 
 	@Override
 	public void processQueryQueue(Map<Long, List<OlafHit>> matchAccumulator, int range, Set<Integer> resourcesToAvoid) {
+		queryQueuedHashes(matchAccumulator, range, resourcesToAvoid, null);
+	}
+
+	@Override
+	public void processQueryQueue(Map<Long, List<OlafHit>> matchAccumulator, int range,
+			Set<Integer> resourcesToAvoid, Set<Integer> onlyResources) {
+		queryQueuedHashes(matchAccumulator, range, resourcesToAvoid, Objects.requireNonNull(onlyResources));
+	}
+
+	private void queryQueuedHashes(Map<Long, List<OlafHit>> matchAccumulator, int range,
+			Set<Integer> resourcesToAvoid, Set<Integer> onlyResources) {
 		List<Long> queue = queryQueue.get();
 		if (queue.isEmpty()) return;
 
@@ -324,15 +335,8 @@ public class OlafStorageClickHouse implements OlafStorage {
                 checkQueryCancelled();
 				List<Long> batch = hashList.subList(i, Math.min(i + batchSize, hashList.size()));
 
-				StringBuilder sql = new StringBuilder("SELECT hash, resource_id, t1 FROM olaf_fingerprints WHERE hash IN (");
-				for (int j = 0; j < batch.size(); j++) {
-					if (j > 0) sql.append(",");
-					sql.append(batch.get(j));
-				}
-				sql.append(")");
-
 				try (Statement stmt = conn.createStatement();
-					 ResultSet rs = stmt.executeQuery(sql.toString())) {
+					 ResultSet rs = stmt.executeQuery(buildQuerySql(batch, onlyResources))) {
 					int rowCount = 0;
 					while (rs.next()) {
                         if ((rowCount++ & 1023) == 0) checkQueryCancelled();
@@ -340,7 +344,8 @@ public class OlafStorageClickHouse implements OlafStorage {
 						int resourceID = rs.getInt("resource_id");
 						int t1 = rs.getInt("t1");
 
-						if (resourcesToAvoid.contains(resourceID)) continue;
+						if (resourcesToAvoid.contains(resourceID)
+								|| (onlyResources != null && !onlyResources.contains(resourceID))) continue;
 
 						Long originalHash = nearToOriginal.get(dbHash);
 						if (originalHash == null) continue;
@@ -362,6 +367,23 @@ public class OlafStorageClickHouse implements OlafStorage {
 		} finally {
 			queue.clear();
 		}
+	}
+
+	static String buildQuerySql(List<Long> hashes, Set<Integer> onlyResources) {
+		StringBuilder sql = new StringBuilder("SELECT hash, resource_id, t1 FROM olaf_fingerprints WHERE hash IN (");
+		for (int i = 0; i < hashes.size(); i++) {
+			if (i > 0) sql.append(',');
+			sql.append(hashes.get(i));
+		}
+		sql.append(')');
+		if (onlyResources == null) return sql.toString();
+		if (onlyResources.isEmpty()) return sql.append(" AND 0").toString();
+
+		StringJoiner ids = new StringJoiner(",", " AND resource_id IN (", ")");
+		for (int resourceId : onlyResources) {
+			ids.add(Integer.toString(resourceId));
+		}
+		return sql.append(ids).toString();
 	}
 
     private static void checkQueryCancelled() {

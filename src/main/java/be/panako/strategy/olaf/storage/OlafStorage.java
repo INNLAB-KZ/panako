@@ -35,6 +35,8 @@
 
 package be.panako.strategy.olaf.storage;
 
+import java.util.AbstractSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -98,6 +100,20 @@ public interface OlafStorage {
 	 * @param resourcesToAvoid For deduplication it might be of interest to filter out some resources.
 	 */
 	void processQueryQueue(Map<Long,List<OlafHit>> matchAccumulator,int range,Set<Integer> resourcesToAvoid);
+
+	/** Query the queued hashes for the supplied resources, still excluding resourcesToAvoid. */
+	default void processQueryQueue(Map<Long, List<OlafHit>> matchAccumulator, int range,
+			Set<Integer> resourcesToAvoid, Set<Integer> onlyResources) {
+		// Storage checks contains() while reading rows, before allocating hits.
+		Set<Integer> excluded = new AbstractSet<Integer>() {
+			@Override public boolean contains(Object id) {
+				return !onlyResources.contains(id) || resourcesToAvoid.contains(id);
+			}
+			@Override public int size() { return Integer.MAX_VALUE; }
+			@Override public Iterator<Integer> iterator() { throw new UnsupportedOperationException(); }
+		};
+		processQueryQueue(matchAccumulator, range, excluded);
+	}
 
 
 	/**

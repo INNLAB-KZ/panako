@@ -91,6 +91,7 @@ public class PanakoHttpServer {
 		server.createContext("/api/v1/store/url", new ApiKeyFilter(new StoreUrlHandler(strategy, writeLock, maxUploadSizeMB)));
 		server.createContext("/api/v1/store", new ApiKeyFilter(new StoreHandler(strategy, writeLock, maxUploadSizeMB)));
 		server.createContext("/api/v1/query/fingerprints", new ApiKeyFilter(new QueryFingerprintsHandler()));
+		server.createContext("/api/v1/compare/fingerprints", new ApiKeyFilter(new CompareFingerprintsHandler()));
 		server.createContext("/api/v1/query", new ApiKeyFilter(new QueryHandler(strategy, maxUploadSizeMB)));
 		server.createContext("/api/v1/monitor/url", new ApiKeyFilter(new MonitorUrlHandler(strategy, maxUploadSizeMB)));
 		server.createContext("/api/v1/monitor", new ApiKeyFilter(new MonitorHandler(strategy, maxUploadSizeMB)));
@@ -115,6 +116,7 @@ public class PanakoHttpServer {
 		System.out.printf("  POST /api/v1/store/rename — rename metadata path for an indexed track (JSON)%n");
 		System.out.printf("  POST /api/v1/query       — query for matches%n");
 		System.out.printf("  POST /api/v1/query/fingerprints — query with pre-computed fingerprints (JSON)%n");
+		System.out.printf("  POST /api/v1/compare/fingerprints — compare OLAF fingerprints with known tracks (JSON)%n");
 		System.out.printf("  POST /api/v1/monitor     — monitor long audio for multiple matches (multipart)%n");
 		System.out.printf("  POST /api/v1/monitor/url — monitor audio from URL (JSON)%n");
 		System.out.printf("  POST /api/v1/delete      — delete fingerprints%n");

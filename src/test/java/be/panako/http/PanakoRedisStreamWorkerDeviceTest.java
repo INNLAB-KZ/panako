@@ -29,6 +29,9 @@ import static org.junit.jupiter.api.Assertions.*;
 class PanakoRedisStreamWorkerDeviceTest {
 	private static final String REQ = "panako.device.request";
 	private static final String RESP = "panako.device.response";
+	private static final String COMPARE_REQ = "panako.device.compare.request";
+	private static final String COMPARE_RESP = "panako.device.compare.response";
+	private static final String GROUP = "panako-device-workers";
 	private static final int TRACK_START = 20;
 	private static final int TRACK_END = 75;
 	private static final int DURATION = 90;
@@ -74,6 +77,9 @@ class PanakoRedisStreamWorkerDeviceTest {
 		config.set(Key.OLAF_STORAGE, "MEMORY");
 		config.set(Key.OLAF_CACHE_TO_FILE, "FALSE");
 		config.set(Key.OLAF_USE_CACHED_PRINTS, "FALSE");
+	}
+
+	private void prepareAudio() throws Exception {
 		track = directory.resolve("track.wav");
 		chunk = directory.resolve("chunk.wav");
 		run("ffmpeg", "-v", "error", "-f", "lavfi",
@@ -94,6 +100,7 @@ class PanakoRedisStreamWorkerDeviceTest {
 
 	@Test
 	void chunkOfBoxPrintsIsRecognizedFromTheRequestAlone() throws Exception {
+		prepareAudio();
 		OlafStrategy strategy = new OlafStrategy();
 		strategy.store(track.toString(), track.getFileName().toString());
 		List<OlafFingerprint> prints = strategy.toFingerprints(chunk.toString());
@@ -127,21 +134,104 @@ class PanakoRedisStreamWorkerDeviceTest {
 		assertTrue(value.contains("Bad print at index 0"), value);
 	}
 
+	@Test
+	void compareUsesTheBodyRequestIdAndTheDeviceGroup() throws Exception {
+		OlafStorageMemory storage = OlafStorageMemory.getInstance();
+		storage.storeMetadata(123, "FRX282511765.mp3", 10, 3);
+		for (int i = 1; i <= 3; i++) storage.addToStoreQueue(10 * i, 123, i);
+		String value = roundTrip(new OlafStrategy(), COMPARE_REQ, COMPARE_RESP, "transport-key", "compare-1",
+				"{\"request_id\":\"compare-1\",\"references\":[{\"identifier\":123}],\"prints\":[[10,1],[20,2],[30,3]]}");
+		assertTrue(value.startsWith("{\"status\":\"ok\",\"request_id\":\"compare-1\""), value);
+		assertTrue(value.contains("\"time_factor\":1.000,\"hits\":3"), value);
+		try (Jedis j = pool.getResource()) {
+			assertEquals(0, j.xpending(COMPARE_REQ, GROUP).getTotal());
+			assertEquals(0, j.xlen(RESP));
+		}
+	}
+
+	@Test
+	void missingCompareIdGetsAnErrorAndIsAcknowledged() throws Exception {
+		String value = roundTrip(new OlafStrategy(), COMPARE_REQ, COMPARE_RESP, "fallback", "fallback",
+				"{\"references\":[{\"identifier\":1}],\"prints\":[[1,2]]}");
+		assertEquals("{\"status\":\"error\",\"request_id\":null,\"error\":\"Missing 'request_id'\"}", value);
+		try (Jedis j = pool.getResource()) {
+			assertEquals(0, j.xpending(COMPARE_REQ, GROUP).getTotal());
+		}
+	}
+
+	@Test
+	void configuredStreamsPreserveTheRequestIdOnValidationErrors() throws Exception {
+		System.setProperty("PANAKO_DEVICE_COMPARE_REQUEST_STREAM", "custom.request");
+		System.setProperty("PANAKO_DEVICE_COMPARE_RESPONSE_STREAM", "custom.response");
+		try {
+			String value = roundTrip(new OlafStrategy(), "custom.request", "custom.response", "fallback", "id-7",
+					"{\"prints\":[],\"request_id\":\"id-\\u0037\"}");
+			assertEquals("{\"status\":\"error\",\"request_id\":\"id-7\",\"error\":\"Empty 'prints'\"}", value);
+			try (Jedis j = pool.getResource()) {
+				assertEquals(0, j.xpending("custom.request", GROUP).getTotal());
+				assertFalse(j.exists(COMPARE_REQ));
+			}
+		} finally {
+			System.clearProperty("PANAKO_DEVICE_COMPARE_REQUEST_STREAM");
+			System.clearProperty("PANAKO_DEVICE_COMPARE_RESPONSE_STREAM");
+		}
+	}
+
+	@Test
+	void failedComparePublicationLeavesTheRequestPending() throws Exception {
+		PanakoRedisStreamWorker worker = new PanakoRedisStreamWorker(new OlafStrategy(), new ReentrantLock(), 10, "device");
+		Thread thread = new Thread(worker, "compare-publication-test");
+		thread.setDaemon(true);
+		try (Jedis j = pool.getResource()) {
+			j.set(COMPARE_RESP, "wrong type for XADD");
+			j.xadd(COMPARE_REQ, StreamEntryID.NEW_ENTRY, Map.of("key", "bad", "value", "{}"));
+			thread.start();
+			assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+				while (!j.info("errorstats").contains("errorstat_WRONGTYPE")) Thread.sleep(20);
+			});
+		} finally {
+			worker.stop();
+			thread.interrupt();
+			thread.join(8000);
+		}
+		try (Jedis j = pool.getResource()) {
+			assertEquals(1, j.xpending(COMPARE_REQ, GROUP).getTotal());
+		}
+	}
+
+	@Test
+	void otherWorkerModesNeverSubscribeToComparisons() {
+		for (String mode : List.of("stage1", "refine")) {
+			PanakoRedisStreamWorker worker = new PanakoRedisStreamWorker(new OlafStrategy(), new ReentrantLock(), 10, mode);
+			try (Jedis j = pool.getResource()) {
+				// Subscriptions create their groups with MKSTREAM in the constructor.
+				assertFalse(j.exists(COMPARE_REQ), mode);
+			} finally {
+				worker.stop();
+			}
+		}
+	}
+
 	private String roundTrip(OlafStrategy strategy, String key, String task) throws Exception {
+		return roundTrip(strategy, REQ, RESP, key, key, task);
+	}
+
+	private String roundTrip(OlafStrategy strategy, String request, String response, String key,
+							 String expectedKey, String task) throws Exception {
 		PanakoRedisStreamWorker worker = new PanakoRedisStreamWorker(strategy, new ReentrantLock(), 10, "device");
 		Thread thread = new Thread(worker, "device-test-worker");
 		thread.setDaemon(true);
 		thread.start();
 		try {
 			try (Jedis j = pool.getResource()) {
-				j.xadd(REQ, StreamEntryID.NEW_ENTRY, Map.of("key", key, "value", task));
+				j.xadd(request, StreamEntryID.NEW_ENTRY, Map.of("key", key, "value", task));
 			}
 			long deadline = System.currentTimeMillis() + 60000;
 			while (System.currentTimeMillis() < deadline) {
 				try (Jedis j = pool.getResource()) {
-					List<StreamEntry> r = j.xrange(RESP, (StreamEntryID) null, (StreamEntryID) null);
+					List<StreamEntry> r = j.xrange(response, (StreamEntryID) null, (StreamEntryID) null);
 					if (!r.isEmpty()) {
-						assertEquals(key, r.get(0).getFields().get("key"));
+						assertEquals(expectedKey, r.get(0).getFields().get("key"));
 						return r.get(0).getFields().get("value");
 					}
 				}

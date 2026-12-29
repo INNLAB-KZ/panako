@@ -207,7 +207,7 @@ final class DeviceChunks {
 	}
 
 	/** Index of the first non-blank character after {@code "key":}, or -1. Top-level keys only. */
-	private static int valueStart(String json, String key) {
+	static int valueStart(String json, String key) {
 		if (json == null) return -1;
 		String search = "\"" + key + "\"";
 		int depth = 0;

@@ -423,6 +423,75 @@ curl -X POST http://localhost:8080/api/v1/query/fingerprints \
 
 Response format is identical to `POST /api/v1/query`.
 
+### `POST /api/v1/compare/fingerprints`
+
+Compare a listening box's OLAF fingerprints with known tracks to find the boundaries of a
+play or distinguish versions that share a passage. This read-only operation uses
+`OLAF_QUERY_RANGE` and keeps hits only for the supplied references. It skips the usual
+search and monitor thresholds for score, hit count, density, coverage and duration.
+With ClickHouse, filtering by reference track happens on the database server.
+
+The HTTP endpoint accepts `application/json`. Redis uses the same body on
+`panako.device.compare.request` and returns the same JSON on `panako.device.compare.response`.
+Only `PANAKO_WORKER_MODE=device` reads this stream, using the same group as ordinary chunks.
+Use `request_id` as the Redis entry key in both directions.
+
+```json
+{"request_id":"box-42","references":[{"isrc":"FRX282511765"},{"identifier":1660929303}],
+ "prints":[[2999046813,1250],[1925314461,1500],[1829130112,1750],[394315820,3250]],
+ "bin_seconds":12,"max_alignments":3}
+```
+
+- `request_id` is a nonempty string required on Redis. HTTP accepts an omitted ID and returns `null`.
+- `references` contains 1–8 objects, each with either an `isrc` string or a positive integer
+  `identifier`. ISRCs use the filename mapping described in [Identifier Logic](#identifier-logic).
+- `prints` contains 1–200,000 pairs in any order. Each pair holds a hash in `0…2^34-1`
+  and a nonnegative OLAF block number from the start of the query (8 ms by default).
+  Repeated hashes at different times all contribute.
+- `bin_seconds` is an integer from 1 to 60 (default 12). `max_alignments` is an integer
+  from 1 to 10 per reference (default 3).
+
+Example response for a play starting eight seconds into the query
+
+```json
+{"status":"ok","request_id":"box-42","query_duration_seconds":26.008,"query_fingerprints":4,
+ "bin_seconds":12,"processing_time_ms":41,"references":[
+  {"isrc":"FRX282511765","identifier":1747972003,"indexed":true,"duration_seconds":201.300,
+   "fingerprints_count":15820,"hits":3,"noise_hits_per_bin":0.0,"alignments":[
+    {"offset_seconds":-8.000,"time_factor":1.000,"hits":3,
+     "query_start_seconds":10.000,"query_end_seconds":14.000,
+     "reference_start_seconds":2.000,"reference_end_seconds":6.000,"bins":[
+      {"query_start_seconds":0.0,"prints":1,"hits":1,"reference_start_seconds":-8.0},
+      {"query_start_seconds":12.0,"prints":2,"hits":2,"reference_start_seconds":4.0}]}]},
+  {"isrc":null,"identifier":1660929303,"indexed":false}]}
+```
+
+- Query duration ends one block after the largest `t1`. References follow request order.
+  The response echoes the supplied ISRC or derives it from the stored path when possible.
+  Missing or incomplete metadata gives `indexed:false`. Indexed references include their
+  catalog duration and fingerprint count even when `alignments` is empty.
+- Reference `hits` counts all matching query/reference pairs. `noise_hits_per_bin` divides
+  pairs outside all returned alignments by the number of query bins containing prints.
+- Alignments follow peaks in the histogram of reference time minus query time. Each step
+  takes the strongest remaining alignment with at least three matching query prints.
+  Ties favor the smaller offset. Each pair belongs to at most one alignment.
+- `offset_seconds` is the predicted reference position at query time zero. OLAF defines
+  `time_factor` as one minus the slope of the time difference, so the predicted reference
+  position at query time `q` is `offset_seconds + (2 - time_factor) * q`. Drift stays within
+  `OLAF_MIN_TIME_FACTOR` and `OLAF_MAX_TIME_FACTOR`. Small samples use 1. Hits must lie
+  within 0.25 seconds of the line. Start and end fields report the actual first and last hits.
+- Bins start at multiples of `bin_seconds` from zero. Only bins with hits appear, in time
+  order. `prints` counts all query fingerprints in the bin. Alignment and bin `hits` count
+  each matched query print once per alignment. The projected `reference_start_seconds`
+  at a bin boundary can be negative.
+
+Invalid input returns HTTP 400. Other HTTP methods return 405. Redis acknowledges invalid
+requests after publishing the error and leaves the request pending if publication fails.
+
+```json
+{"status":"error","request_id":"box-42","error":"Too many references"}
+```
+
 ### `POST /api/v1/monitor`
 
 Monitor a long audio file (e.g. radio recording) and find all matching tracks. The audio is split into overlapping windows and each window is queried separately. Results are **deduplicated by track** — multiple window hits for the same track are merged into a single entry with the overall time range. Accepts `multipart/form-data` with field name `audio`.
@@ -771,6 +840,7 @@ When `REDIS_ENABLED=true`, workers also consume tasks from Redis Streams instead
 | `panako.monitor.request` | `panako.monitor.response` | Monitor long audio for multiple matches |
 | `panako.monitor.refine.request` | `panako.monitor.refine.response` | Stage 3 refine (dedicated pool, `PANAKO_WORKER_MODE=refine`) |
 | `panako.device.request` | `panako.device.response` | Listening-box fingerprint chunks (dedicated pool, `PANAKO_WORKER_MODE=device`) |
+| `panako.device.compare.request` | `panako.device.compare.response` | Compare box fingerprints with known tracks in the same `device` pool |
 
 Priority Stage 1 is opt-in per container: `PANAKO_PRIORITY_ENABLED` (`true`/`false`, default `false`)
 and `PANAKO_PRIORITY_REQUEST_STREAM` (default `panako.monitor.priority.request`). When true, a
@@ -800,7 +870,7 @@ download path.
 ### Listening-box chunks (`PANAKO_WORKER_MODE=device`)
 
 Listening boxes compute OLAF fingerprints themselves and send them to the backend, which
-forwards chunks of one to two minutes. A `device` worker reads only `panako.device.request`
+forwards chunks of one to two minutes. For ordinary chunks a `device` worker reads `panako.device.request`
 (consumer group `panako-device-workers`) and answers on `panako.device.response`. It scans the
 chunk with the same monitor windows (`MONITOR_STEP_SIZE`/`MONITOR_OVERLAP`), cluster merge and
 `MONITOR_MIN_SCORE`/`MONITOR_MIN_PERCENTAGE` filter as a recording. There is no download, no
@@ -816,6 +886,8 @@ scanned, so the tail is never skipped.
 |---|---|---|
 | `PANAKO_DEVICE_REQUEST_STREAM` | `panako.device.request` | Request stream |
 | `PANAKO_DEVICE_RESPONSE_STREAM` | `panako.device.response` | Response stream |
+| `PANAKO_DEVICE_COMPARE_REQUEST_STREAM` | `panako.device.compare.request` | Requests for [fingerprint comparison](#post-apiv1comparefingerprints) |
+| `PANAKO_DEVICE_COMPARE_RESPONSE_STREAM` | `panako.device.compare.response` | Comparison results keyed by `request_id` |
 | `PANAKO_DEVICE_GROUP_ID` | `panako-device-workers` | Consumer group |
 
 Request (`key` = `chunk_id`):

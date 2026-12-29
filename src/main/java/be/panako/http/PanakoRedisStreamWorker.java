@@ -76,6 +76,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private static final String DEVICE_GROUP = "panako-device-workers";
 	private static final String DEFAULT_DEVICE_REQUEST_STREAM = "panako.device.request";
 	private static final String DEFAULT_DEVICE_RESPONSE_STREAM = "panako.device.response";
+	private static final String DEFAULT_DEVICE_COMPARE_REQUEST_STREAM = "panako.device.compare.request";
+	private static final String DEFAULT_DEVICE_COMPARE_RESPONSE_STREAM = "panako.device.compare.response";
 	/** Stream for olaf_metadata patch operations (rename, etc) — kept separate from
 	 *  the indexing path so patches don't compete with audio downloads/fingerprinting. */
 	private static final String DEFAULT_PATCH_REQUEST_STREAM = "panako-store-patch";
@@ -97,6 +99,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 	/** Listening-box chunks; empty string unless {@code workerMode} is {@link #MODE_DEVICE}. */
 	private final String deviceRequestStream;
 	private final String deviceResponseStream;
+	private final String deviceCompareRequestStream;
+	private final String deviceCompareResponseStream;
 
 	private final List<String> subscribedStreams;
 	/** Urgent Stage-1 stream; empty string when this worker does not handle priority. */
@@ -170,6 +174,10 @@ public class PanakoRedisStreamWorker implements Runnable {
 				? getEnvOrDefault("PANAKO_DEVICE_REQUEST_STREAM", DEFAULT_DEVICE_REQUEST_STREAM) : "";
 		this.deviceResponseStream = device
 				? getEnvOrDefault("PANAKO_DEVICE_RESPONSE_STREAM", DEFAULT_DEVICE_RESPONSE_STREAM) : "";
+		this.deviceCompareRequestStream = device
+				? getEnvOrDefault("PANAKO_DEVICE_COMPARE_REQUEST_STREAM", DEFAULT_DEVICE_COMPARE_REQUEST_STREAM) : "";
+		this.deviceCompareResponseStream = device
+				? getEnvOrDefault("PANAKO_DEVICE_COMPARE_RESPONSE_STREAM", DEFAULT_DEVICE_COMPARE_RESPONSE_STREAM) : "";
 		if (device) {
 			// Fingerprint chunks only: no store, patch, monitor or backfill streams.
 			this.storeRequestStream = "";
@@ -200,6 +208,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 		List<String> streams = new ArrayList<>();
 		if (device) {
 			streams.add(deviceRequestStream);
+			streams.add(deviceCompareRequestStream);
 		} else if (this.workerMode.equals(MODE_REFINE)) {
 			streams.add(monitorRequestStream);
 		} else if (backfillConsume && !backfillPublish) {
@@ -351,6 +360,10 @@ public class PanakoRedisStreamWorker implements Runnable {
 
 		if (!deviceRequestStream.isEmpty() && stream.equals(deviceRequestStream)) {
 			handleDeviceChunk(key, body);
+			return;
+		}
+		if (!deviceCompareRequestStream.isEmpty() && stream.equals(deviceCompareRequestStream)) {
+			handleDeviceCompare(key, body);
 			return;
 		}
 		try {
@@ -553,6 +566,26 @@ public class PanakoRedisStreamWorker implements Runnable {
 		}
 		send(deviceResponseStream, chunk.chunkId, json);
 		LOG.info("Redis device chunk " + chunk.chunkId + ": " + chunk.prints.size() + " prints");
+	}
+
+	private void handleDeviceCompare(String key, String body) {
+		DeviceCompareRequest request;
+		try {
+			request = DeviceCompareRequest.parse(body, true);
+		} catch (IllegalArgumentException e) {
+			String id = DeviceCompareRequest.errorId(body);
+			send(deviceCompareResponseStream, id == null || id.isBlank() ? key : id, DeviceCompare.error(id, e.getMessage()));
+			return;
+		}
+		String json;
+		try {
+			json = DeviceCompare.compare(request);
+		} catch (RuntimeException e) {
+			LOG.log(Level.SEVERE, "Redis device comparison failed: " + request.requestId, e);
+			json = DeviceCompare.error(request.requestId, "Comparison failed");
+		}
+		// A failed XADD must reach the dispatcher and leave the request pending.
+		send(deviceCompareResponseStream, request.requestId, json);
 	}
 
 	private void handleMonitorRequest(String key, String body) {

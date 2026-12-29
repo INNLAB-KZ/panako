@@ -77,6 +77,12 @@ public class OlafCachingStorage implements OlafStorage{
     }
 
     @Override
+    public void processQueryQueue(Map<Long, List<OlafHit>> matchAccumulator, int range,
+                                  Set<Integer> resourcesToAvoid, Set<Integer> onlyResources) {
+        invertedIndex.processQueryQueue(matchAccumulator, range, resourcesToAvoid, onlyResources);
+    }
+
+    @Override
     public void addToDeleteQueue(long fingerprintHash, int resourceIdentifier, int t1) {
         cachingIndex.addToDeleteQueue(fingerprintHash,resourceIdentifier,t1);
         invertedIndex.addToDeleteQueue(fingerprintHash,resourceIdentifier,t1);
