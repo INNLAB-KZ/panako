@@ -141,7 +141,7 @@ the `PANAKO_WORKER_MODE` env var:
 | `stage1` *(default)* | `panako.monitor.request` → `panako.monitor.response` (+ store topics if `KAFKA_MODE=ALL\|STORE`) | `panako` (or `KAFKA_GROUP_ID`) |
 | `refine` | `panako.monitor.refine.request` → `panako.monitor.refine.response` | `panako-worker-refine` |
 | `both` | Both pools at once — one stage1 consumer + one refine consumer in the same JVM | `panako` **and** `panako-worker-refine` (one consumer each) |
-| `device` | Redis Streams only. Recognizes box chunks on `panako.device.request` → `panako.device.response` and compares prints with known tracks on `panako.device.compare.request` → `panako.device.compare.response`. Both run without audio or storage writes. See [API_README.md](API_README.md#post-apiv1comparefingerprints) | `panako-device-workers` |
+| `device` | Redis Streams only. Recognizes box chunks on `panako.device.request` → `panako.device.response` and compares prints with known tracks on `panako.device.compare.request` → `panako.device.compare.response`. Both run without audio or storage writes. With OLAF on ClickHouse, the worker caches track metadata in memory for 5 minutes. See [API_README.md](API_README.md#post-apiv1comparefingerprints) | `panako-device-workers` |
 
 Request/response JSON schemas are identical across modes — only the topic names
 and consumer group differ. All three modes can coexist in the same cluster;
@@ -208,6 +208,10 @@ while query parameters are omitted from logs. Failed origin downloads remove par
 fall back once to original CDN URL when fallback is enabled.
 
 Redis workers execute fresh and reclaimed messages through the same serial dispatcher.
+With multiple regular streams, the worker checks each in turn without `BLOCK` until it
+finds a task, so an empty stream cannot delay work already queued on another stream.
+If all are empty, the worker waits on each in turn for up to 250 ms at a time, with
+a total wait budget of `REDIS_BLOCK_MS` (default 5000 ms).
 Each worker owns at most one task at a time; reclaim does not create an extra processing
 thread. A heartbeat refreshes the active message's pending-entry idle time every
 `min(30 seconds, REDIS_CLAIM_IDLE_MS / 3)`. After a crash, heartbeats stop and another
@@ -219,7 +223,7 @@ result publication, and heartbeat.
 **Priority Stage 1 (opt-in).** With `PANAKO_PRIORITY_ENABLED=true` (default `false`), a
 `stage1` worker that handles monitor (`KAFKA_MODE` `ALL` or `MONITOR`) creates the group on
 `PANAKO_PRIORITY_REQUEST_STREAM` (default `panako.monitor.priority.request`, `XGROUP CREATE ... 0 MKSTREAM`)
-and, before every read of the regular queue, polls the priority stream without `BLOCK`
+and polls the priority stream once without `BLOCK` at the start of each dispatch cycle
 (stale entries via `XAUTOCLAIM` first, then fresh). Entries have the same format as
 `panako.monitor.request`; the response goes to `panako.monitor.response` and the ACK to the
 priority stream. `BLOCK` applies only to the regular queue. Containers with the flag unset/false,

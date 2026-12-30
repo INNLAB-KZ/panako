@@ -5,6 +5,7 @@ import be.panako.util.Key;
 
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -43,11 +44,16 @@ public class OlafStorageClickHouse implements OlafStorage {
 	private static final Logger LOG = Logger.getLogger(OlafStorageClickHouse.class.getName());
 
 	private static OlafStorageClickHouse instance;
+	private static volatile long metadataCacheTtlNanos;
+	private static volatile int metadataCacheMaxEntries;
 
 	private final String jdbcUrl;
 	private final List<long[]> storeQueue = new ArrayList<>();
 	private final ThreadLocal<List<Long>> queryQueue = ThreadLocal.withInitial(ArrayList::new);
 	private final List<long[]> deleteQueue = new ArrayList<>();
+	private final Map<Long, CachedMetadata> metadataCache = new LinkedHashMap<>(16, 0.75f, true);
+	// Guarded by metadataCache. A local write invalidates any reads still in flight.
+	private long metadataRevision;
 
 	private OlafStorageClickHouse() {
 		this.jdbcUrl = Config.get(Key.OLAF_CLICKHOUSE_URL);
@@ -59,6 +65,21 @@ public class OlafStorageClickHouse implements OlafStorage {
 			instance = new OlafStorageClickHouse();
 		}
 		return instance;
+	}
+
+	/** Opt in to caching for device workers without initializing the storage or connecting to ClickHouse. */
+	public static void enableMetadataCache(long ttlMillis, int maxEntries) {
+		if (ttlMillis <= 0 || maxEntries <= 0) {
+			throw new IllegalArgumentException("Metadata cache TTL and size must be positive");
+		}
+		metadataCacheMaxEntries = maxEntries;
+		metadataCacheTtlNanos = TimeUnit.MILLISECONDS.toNanos(ttlMillis);
+	}
+
+	/** For tests only. Restore the default of reading metadata directly from ClickHouse. */
+	static void disableMetadataCache() {
+		metadataCacheTtlNanos = 0;
+		metadataCacheMaxEntries = 0;
 	}
 
 	private Connection getConnection() throws SQLException {
@@ -144,6 +165,7 @@ public class OlafStorageClickHouse implements OlafStorage {
 			if (title == null) ps.setNull(5, Types.VARCHAR); else ps.setString(5, title);
 			if (audioUrl == null) ps.setNull(6, Types.VARCHAR); else ps.setString(6, audioUrl);
 			ps.executeUpdate();
+			invalidateMetadata(List.of(resourceID));
 		} catch (SQLException e) {
 			LOG.log(Level.SEVERE, "Failed to store metadata", e);
 			throw new IllegalStateException("Failed to store OLAF metadata", e);
@@ -235,6 +257,7 @@ public class OlafStorageClickHouse implements OlafStorage {
 			// Stay below the 60 s socket timeout so the real ClickHouse error reaches the caller.
 			stmt.execute("DELETE FROM olaf_metadata WHERE resource_id IN (" + ids + ")"
 					+ " SETTINGS lightweight_deletes_sync = 2, max_execution_time = 45");
+			invalidateMetadata(counts.keySet());
 			stmt.execute("DELETE FROM olaf_fingerprints WHERE resource_id IN (" + ids + ")"
 					+ " SETTINGS lightweight_deletes_sync = 0");
 			return counts;
@@ -425,12 +448,39 @@ public class OlafStorageClickHouse implements OlafStorage {
 	public void deleteMetadata(long resourceID) {
 		try (Connection conn = getConnection(); Statement stmt = conn.createStatement()) {
 			stmt.execute("ALTER TABLE olaf_metadata DELETE WHERE resource_id = " + resourceID);
+			invalidateMetadata(List.of(resourceID));
 		} catch (SQLException e) {
 			LOG.log(Level.SEVERE, "Failed to delete metadata for " + resourceID, e);
 		}
 	}
 
 	// ===================== METADATA =====================
+
+	private static final class CachedMetadata {
+		private final long loadedAtNanos = System.nanoTime();
+		private final OlafResourceMetadataExt row;
+
+		CachedMetadata(OlafResourceMetadataExt row) {
+			this.row = row;
+		}
+
+		// Keep the mutable base private even on the first read.
+		OlafResourceMetadataExt copy() {
+			OlafResourceMetadata base = new OlafResourceMetadata();
+			base.identifier = row.base.identifier;
+			base.path = row.base.path;
+			base.duration = row.base.duration;
+			base.numFingerprints = row.base.numFingerprints;
+			return new OlafResourceMetadataExt(base, row.title, row.audioUrl);
+		}
+	}
+
+	private void invalidateMetadata(Collection<Long> identifiers) {
+		synchronized (metadataCache) {
+			metadataRevision++;
+			identifiers.forEach(metadataCache::remove);
+		}
+	}
 
 	@Override
 	public OlafResourceMetadata getMetadata(long identifier) {
@@ -443,6 +493,35 @@ public class OlafStorageClickHouse implements OlafStorage {
 	 * {@code audio_url} fields. Returns {@code null} when no row exists.
 	 */
 	public OlafResourceMetadataExt getMetadataExt(long identifier) {
+		long ttlNanos = metadataCacheTtlNanos;
+		if (ttlNanos == 0) return readMetadataExt(identifier);
+
+		long revision;
+		synchronized (metadataCache) {
+			CachedMetadata cached = metadataCache.get(identifier);
+			if (cached != null) {
+				if (System.nanoTime() - cached.loadedAtNanos < ttlNanos) return cached.copy();
+				metadataCache.remove(identifier);
+			}
+			revision = metadataRevision;
+		}
+
+		// Do not hold the cache lock while waiting for ClickHouse.
+		OlafResourceMetadataExt row = readMetadataExt(identifier);
+		if (row == null) return null;
+		CachedMetadata loaded = new CachedMetadata(row);
+		synchronized (metadataCache) {
+			if (revision == metadataRevision) {
+				metadataCache.put(identifier, loaded);
+				while (metadataCache.size() > metadataCacheMaxEntries) {
+					metadataCache.remove(metadataCache.keySet().iterator().next());
+				}
+			}
+		}
+		return loaded.copy();
+	}
+
+	private OlafResourceMetadataExt readMetadataExt(long identifier) {
 		try (Connection conn = getConnection();
 			 PreparedStatement ps = conn.prepareStatement(
 					 "SELECT resource_id, path, duration, num_fingerprints, title, audio_url FROM olaf_metadata FINAL WHERE resource_id = ?")) {
@@ -489,6 +568,10 @@ public class OlafStorageClickHouse implements OlafStorage {
 		try (Connection conn = getConnection(); Statement stmt = conn.createStatement()) {
 			stmt.execute("TRUNCATE TABLE olaf_fingerprints");
 			stmt.execute("TRUNCATE TABLE olaf_metadata");
+			synchronized (metadataCache) {
+				metadataRevision++;
+				metadataCache.clear();
+			}
 			LOG.info("ClickHouse tables cleared");
 		} catch (SQLException e) {
 			LOG.log(Level.SEVERE, "Failed to clear tables", e);

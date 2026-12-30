@@ -6,6 +6,7 @@ import redis.clients.jedis.params.*;
 
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
@@ -198,6 +199,97 @@ class RedisTaskDispatcherTest {
 
     private void priorityGroup(Jedis j) {
         j.xgroupCreate(PRIORITY, GROUP, new StreamEntryID(0, 0), true);
+    }
+
+    private RedisTaskDispatcher twoStreams(long blockMs, String priority) {
+        try (Jedis j = pool.getResource()) {
+            j.xgroupCreate("other", GROUP, new StreamEntryID(0, 0), true);
+            if (priority != null) priorityGroup(j);
+        }
+        return new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM, "other"), priority, 300, blockMs);
+    }
+
+    @Test
+    void emptyStreamDoesNotDelayBusyStream() {
+        RedisTaskDispatcher dispatcher = twoStreams(2000, null);
+        List<StreamEntryID> expected = new ArrayList<>(), received = new ArrayList<>();
+        try (Jedis j = pool.getResource()) {
+            for (int i = 0; i < 4; i++) expected.add(enqueue(j));
+        }
+        long start = System.nanoTime();
+        for (int i = 0; i < 4; i++) {
+            assertTrue(dispatcher.processNext((j, stream, entry) -> {
+                assertEquals(STREAM, stream);
+                received.add(entry.getID());
+            }));
+        }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertEquals(expected, received);
+        assertTrue(elapsedMs < 1500, "Four ready messages took " + elapsedMs + " ms");
+    }
+
+    @Test
+    void arrivalOnSecondStreamIsPickedUpDuringIdleWait() throws Exception {
+        RedisTaskDispatcher dispatcher = twoStreams(4000, null);
+        ScheduledExecutorService producer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            List<StreamEntryID> received = new ArrayList<>();
+            long start = System.nanoTime();
+            Future<StreamEntryID> added = producer.schedule(() -> {
+                try (Jedis j = pool.getResource()) {
+                    return j.xadd("other", StreamEntryID.NEW_ENTRY, Map.of("value", "late"));
+                }
+            }, 300, TimeUnit.MILLISECONDS);
+            assertTrue(dispatcher.processNext((j, stream, entry) -> {
+                assertEquals("other", stream);
+                received.add(entry.getID());
+            }));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertEquals(List.of(added.get(1, TimeUnit.SECONDS)), received);
+            assertTrue(elapsedMs < 2000, "Second stream waited " + elapsedMs + " ms");
+        } finally {
+            producer.shutdownNow();
+        }
+    }
+
+    @Test
+    void idleStreamsShareOneBlockTimeout() {
+        RedisTaskDispatcher dispatcher = twoStreams(600, null);
+        long start = System.nanoTime();
+        assertFalse(dispatcher.processNext((j, stream, entry) -> fail("Unexpected message")));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(elapsedMs >= 500 && elapsedMs <= 1800, "Idle wait took " + elapsedMs + " ms");
+    }
+
+    @Test
+    void busyStreamsAlternate() {
+        RedisTaskDispatcher dispatcher = twoStreams(2000, null);
+        try (Jedis j = pool.getResource()) {
+            for (int i = 0; i < 2; i++) {
+                enqueue(j);
+                j.xadd("other", StreamEntryID.NEW_ENTRY, Map.of("value", "other"));
+            }
+        }
+        List<String> order = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            assertTrue(dispatcher.processNext((j, stream, entry) -> order.add(stream)));
+        }
+        assertEquals(List.of(STREAM, "other", STREAM, "other"), order);
+    }
+
+    @Test
+    void priorityComesBeforeBothRegularStreams() {
+        RedisTaskDispatcher dispatcher = twoStreams(2000, PRIORITY);
+        try (Jedis j = pool.getResource()) {
+            enqueue(j);
+            j.xadd("other", StreamEntryID.NEW_ENTRY, Map.of("value", "other"));
+            j.xadd(PRIORITY, StreamEntryID.NEW_ENTRY, Map.of("value", "urgent"));
+        }
+        List<String> order = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            assertTrue(dispatcher.processNext((j, stream, entry) -> order.add(stream)));
+        }
+        assertEquals(List.of(PRIORITY, STREAM, "other"), order);
     }
 
     @Test

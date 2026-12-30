@@ -17,9 +17,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-/** Serial admission for fresh and reclaimed messages within one Redis worker. */
+/**
+ * Serial admission for fresh and reclaimed messages within one Redis worker.
+ * With multiple regular streams, poll each in turn without blocking so an empty
+ * stream cannot delay ready work. If all are idle, share one timeout across
+ * short round-robin waits so arrivals on any stream are picked up promptly.
+ */
 final class RedisTaskDispatcher {
     private static final Logger LOG = Logger.getLogger(RedisTaskDispatcher.class.getName());
+    private static final long IDLE_SLICE_MS = 250;
     // Checking ownership and refreshing idle time must be atomic. Never steal a
     // message back from another consumer after a pause or connection outage.
     private static final String RENEW =
@@ -96,10 +102,21 @@ final class RedisTaskDispatcher {
                 }
                 if (entry != null) picked = priorityStream;
             }
-            if (entry == null) {
-                picked = streams.get(streamIndex++ % streams.size());
-                streamIndex %= streams.size();
+            if (entry == null && streams.size() == 1) {
+                picked = streams.get(0);
                 entry = fetch(jedis, picked, blockMs);
+            } else if (entry == null) {
+                for (int i = 0; i < streams.size() && entry == null; i++) {
+                    picked = nextStream();
+                    entry = fetch(jedis, picked, 0);
+                }
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockMs);
+                while (entry == null) {
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (remainingMs <= 0) return false;
+                    picked = nextStream();
+                    entry = fetch(jedis, picked, Math.min(remainingMs, IDLE_SLICE_MS));
+                }
             }
             if (entry == null) return false;
             final String stream = picked;
@@ -144,6 +161,12 @@ final class RedisTaskDispatcher {
             }
             return true;
         }
+    }
+
+    private String nextStream() {
+        String stream = streams.get(streamIndex);
+        streamIndex = (streamIndex + 1) % streams.size();
+        return stream;
     }
 
     private void recreatePriorityGroup(Jedis jedis) {

@@ -53,7 +53,7 @@ Routes are registered in `PanakoHttpServer`: `health`, `stats`, `store`, `store/
 ### Async workers
 - `PANAKO_WORKER_MODE` = `stage1` (default) | `refine` | `both` selects topics/streams and the consumer group. `both` starts one pool of each kind, and `KAFKA_WORKER_THREADS` / `REDIS_WORKER_THREADS` apply per pool.
 - Kafka is enabled by `KAFKA_ENABLED=TRUE`. `KAFKA_MODE` is `ALL`, `STORE`, or `MONITOR`.
-- Redis Streams is enabled by `REDIS_ENABLED=true`. `RedisTaskDispatcher` runs fresh and reclaimed (`XAUTOCLAIM`) messages serially, one task per worker. A heartbeat keeps the pending entry alive, and delivery is at least once.
+- Redis Streams is enabled by `REDIS_ENABLED=true`. `RedisTaskDispatcher` runs fresh and reclaimed (`XAUTOCLAIM`) messages serially, one task per worker. With multiple regular streams, it polls without `BLOCK` first and, if all are empty, waits in round-robin slices of up to 250 ms within one `REDIS_BLOCK_MS` timeout. A heartbeat keeps the pending entry alive, and delivery is at least once.
 - `AudioDownloadRouter` rewrites `AUDIO_CDN_HOST` URLs to `AUDIO_ORIGIN_BASE_URL` before download. When the origin download fails, it retries the CDN once.
 - `StoreResourceCleanup` rolls back partial fingerprints after a failed store. `LongAudioDuplicateCheck` checks audio longer than 30 s in overlapping 30-second windows, requiring consistent reference alignment across the recording.
 

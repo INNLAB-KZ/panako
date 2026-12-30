@@ -78,6 +78,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private static final String DEFAULT_DEVICE_RESPONSE_STREAM = "panako.device.response";
 	private static final String DEFAULT_DEVICE_COMPARE_REQUEST_STREAM = "panako.device.compare.request";
 	private static final String DEFAULT_DEVICE_COMPARE_RESPONSE_STREAM = "panako.device.compare.response";
+	private static final long DEVICE_METADATA_CACHE_TTL_MS = 5 * 60_000L;
+	private static final int DEVICE_METADATA_CACHE_MAX_ENTRIES = 10_000;
 	/** Stream for olaf_metadata patch operations (rename, etc) — kept separate from
 	 *  the indexing path so patches don't compete with audio downloads/fingerprinting. */
 	private static final String DEFAULT_PATCH_REQUEST_STREAM = "panako-store-patch";
@@ -301,6 +303,12 @@ public class PanakoRedisStreamWorker implements Runnable {
 		}
 		this.dispatcher = new RedisTaskDispatcher(pool, groupId, consumerName,
 				subscribedStreams, priorityRequestStream, claimIdleMs, blockMs);
+		if (device && "OLAF".equalsIgnoreCase(Config.get(Key.STRATEGY))
+				&& "CLICKHOUSE".equalsIgnoreCase(Config.get(Key.OLAF_STORAGE))) {
+			OlafStorageClickHouse.enableMetadataCache(DEVICE_METADATA_CACHE_TTL_MS, DEVICE_METADATA_CACHE_MAX_ENTRIES);
+			LOG.info("Redis device metadata cache enabled (TTL " + DEVICE_METADATA_CACHE_TTL_MS
+					+ " ms, max " + DEVICE_METADATA_CACHE_MAX_ENTRIES + " entries)");
+		}
 	}
 
 	public void stop() {
@@ -548,6 +556,7 @@ public class PanakoRedisStreamWorker implements Runnable {
 	 * so the message is not acknowledged and is delivered again.
 	 */
 	private void handleDeviceChunk(String key, String body) {
+		long started = System.nanoTime();
 		DeviceChunks.Chunk chunk;
 		try {
 			chunk = DeviceChunks.parse(body);
@@ -565,7 +574,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 			return;
 		}
 		send(deviceResponseStream, chunk.chunkId, json);
-		LOG.info("Redis device chunk " + chunk.chunkId + ": " + chunk.prints.size() + " prints");
+		long elapsedMs = (System.nanoTime() - started) / 1_000_000;
+		LOG.info("Redis device chunk " + chunk.chunkId + ": " + chunk.prints.size() + " prints, " + elapsedMs + " ms");
 	}
 
 	private void handleDeviceCompare(String key, String body) {
