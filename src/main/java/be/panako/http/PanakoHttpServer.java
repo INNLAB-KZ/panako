@@ -7,6 +7,8 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -261,6 +263,8 @@ public class PanakoHttpServer {
 			if (redisEnabled == null) redisEnabled = System.getenv("REDIS_ENABLED");
 			if (redisEnabled != null && redisEnabled.equalsIgnoreCase("true")) {
 				int redisWorkerCount = getIntConfig("REDIS_WORKER_THREADS", 1);
+				List<PanakoRedisStreamWorker> workers = new ArrayList<>();
+				List<Thread> redisThreads = new ArrayList<>();
 				String workerMode = PanakoKafkaWorker.resolveWorkerMode();
 				String[] pools = workerMode.equals(PanakoKafkaWorker.MODE_BOTH)
 						? new String[] { PanakoRedisStreamWorker.MODE_STAGE1, PanakoRedisStreamWorker.MODE_REFINE }
@@ -269,10 +273,18 @@ public class PanakoHttpServer {
 					for (int i = 0; i < redisWorkerCount; i++) {
 						PanakoRedisStreamWorker redisWorker = new PanakoRedisStreamWorker(
 								Strategy.getInstance(), server.writeLock, maxUploadSizeMB, pool);
+						workers.add(redisWorker);
 						Thread redisThread = new Thread(redisWorker, "panako-redis-worker-" + pool + "-" + i);
 						redisThread.setDaemon(true);
-						redisThread.start();
+						redisThreads.add(redisThread);
 					}
+				}
+				if (!workers.isEmpty()) {
+					long waitMs = getIntConfig("REDIS_SHUTDOWN_WAIT_MS", 8000);
+					Runtime.getRuntime().addShutdownHook(new Thread(
+							() -> PanakoRedisStreamWorker.shutdownAll(workers, waitMs), "panako-redis-shutdown"));
+					// A worker can take a message as soon as its thread starts.
+					for (Thread thread : redisThreads) thread.start();
 				}
 				String redisHost = System.getenv("REDIS_HOST");
 				if (redisHost == null) redisHost = "127.0.0.1";

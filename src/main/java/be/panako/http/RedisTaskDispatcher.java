@@ -13,7 +13,6 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -32,6 +31,11 @@ final class RedisTaskDispatcher {
             "local p=redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[3],ARGV[3],1) " +
             "if #p==0 or p[1][2]~=ARGV[2] then return 0 end " +
             "local ids=redis.call('XCLAIM',KEYS[1],ARGV[1],ARGV[2],0,ARGV[3],'IDLE',0,'JUSTID') " +
+            "return #ids";
+    private static final String RELEASE =
+            "local p=redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[3],ARGV[3],1) " +
+            "if #p==0 or p[1][2]~=ARGV[2] then return 0 end " +
+            "local ids=redis.call('XCLAIM',KEYS[1],ARGV[1],ARGV[2],0,ARGV[3],'IDLE',ARGV[4],'JUSTID') " +
             "return #ids";
     private static final String ACK =
             "local p=redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[3],ARGV[3],1) " +
@@ -53,6 +57,21 @@ final class RedisTaskDispatcher {
     private final Map<String, StreamEntryID> cursors = new HashMap<>();
     private int streamIndex;
     private final Map<String, Boolean> reclaimFirstByStream = new HashMap<>();
+    private volatile boolean stopRequested;
+    // The dispatcher monitor is held throughout the handler. Use a separate lock
+    // to serialize heartbeat, release and ACK without waiting for the handler.
+    private final Object finished = new Object();
+    private ActiveTask activeTask;
+
+    private static final class ActiveTask {
+        final String stream;
+        final StreamEntryID id;
+
+        ActiveTask(String stream, StreamEntryID id) {
+            this.stream = stream;
+            this.id = id;
+        }
+    }
 
     RedisTaskDispatcher(JedisPool pool, String group, String consumer,
                         List<String> streams, long claimIdleMs, long blockMs) {
@@ -78,8 +97,25 @@ final class RedisTaskDispatcher {
         this.blockMs = blockMs;
     }
 
+    void requestStop() {
+        stopRequested = true;
+    }
+
+    /** Make the current entry reclaimable without interrupting its handler. */
+    String releaseActive() {
+        synchronized (finished) {
+            ActiveTask task = activeTask;
+            if (task == null) return null;
+            try (Jedis jedis = pool.getResource()) {
+                activeTask = null;
+                return release(jedis, task.stream, task.id) ? task.stream + ":" + task.id : null;
+            }
+        }
+    }
+
     /** Do not prefetch: waiting tasks would age in the PEL without a heartbeat. */
     synchronized boolean processNext(Handler handler) {
+        if (stopRequested) return false;
         try (Jedis jedis = pool.getResource()) {
             String picked = null;
             StreamEntry entry = null;
@@ -106,12 +142,12 @@ final class RedisTaskDispatcher {
                 picked = streams.get(0);
                 entry = fetch(jedis, picked, blockMs);
             } else if (entry == null) {
-                for (int i = 0; i < streams.size() && entry == null; i++) {
+                for (int i = 0; i < streams.size() && entry == null && !stopRequested; i++) {
                     picked = nextStream();
                     entry = fetch(jedis, picked, 0);
                 }
                 long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockMs);
-                while (entry == null) {
+                while (entry == null && !stopRequested) {
                     long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
                     if (remainingMs <= 0) return false;
                     picked = nextStream();
@@ -120,23 +156,27 @@ final class RedisTaskDispatcher {
             }
             if (entry == null) return false;
             final String stream = picked;
+            if (stopRequested) {
+                // A blocking read can still deliver an entry after the stop request.
+                release(jedis, stream, entry.getID());
+                return false;
+            }
 
             final StreamEntry active = entry;
             // Refresh immediately before starting and keep the lease alive even
             // when audio processing takes longer than the reclaim idle threshold.
             if (!renew(jedis, stream, active.getID())) return false;
+            ActiveTask task = new ActiveTask(stream, active.getID());
             ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "panako-redis-heartbeat");
                 t.setDaemon(true);
                 return t;
             });
             long interval = Math.max(1, Math.min(30_000, claimIdleMs / 3));
-            // Serialize renewal with final ACK. A renewal already scheduled at
-            // completion must not report our own successful ACK as lease loss.
-            AtomicBoolean finished = new AtomicBoolean();
             heartbeat.scheduleWithFixedDelay(() -> {
                 synchronized (finished) {
-                    if (finished.get()) return;
+                    // A late heartbeat must never renew a released or completed task.
+                    if (activeTask != task) return;
                     try (Jedis leaseConnection = pool.getResource()) {
                         if (!renew(leaseConnection, stream, active.getID())) {
                             LOG.warning("Redis task ownership lost for " + stream + ":" + active.getID());
@@ -147,15 +187,24 @@ final class RedisTaskDispatcher {
                 }
             }, interval, interval, TimeUnit.MILLISECONDS);
             try {
+                synchronized (finished) {
+                    // Stop may also arrive during the initial renewal or heartbeat setup.
+                    if (stopRequested) {
+                        release(jedis, stream, active.getID());
+                        return false;
+                    }
+                    activeTask = task;
+                }
                 handler.process(jedis, stream, active);
                 // Errors (including OOM) must leave the message pending.
                 synchronized (finished) {
-                    finished.set(true);
+                    // Even after release, ACK if nobody else has claimed the entry.
+                    activeTask = null;
                     acknowledge(jedis, stream, active.getID());
                 }
             } finally {
                 synchronized (finished) {
-                    finished.set(true);
+                    activeTask = null;
                 }
                 heartbeat.shutdownNow();
             }
@@ -182,10 +231,11 @@ final class RedisTaskDispatcher {
 
     /** One reclaim/read attempt on a stream; reclaim and fresh reads alternate in priority per stream. */
     private StreamEntry fetch(Jedis jedis, String stream, long block) {
+        if (stopRequested) return null;
         boolean reclaimFirst = reclaimFirstByStream.getOrDefault(stream, true);
         reclaimFirstByStream.put(stream, !reclaimFirst);
         StreamEntry entry = reclaimFirst ? reclaim(jedis, stream) : null;
-        if (entry == null) {
+        if (entry == null && !stopRequested) {
             XReadGroupParams params = XReadGroupParams.xReadGroupParams().count(1);
             if (block > 0) params.block((int) block);
             List<Map.Entry<String, List<StreamEntry>>> response = jedis.xreadGroup(
@@ -199,6 +249,7 @@ final class RedisTaskDispatcher {
     }
 
     private StreamEntry reclaim(Jedis jedis, String stream) {
+        if (stopRequested) return null;
         Map.Entry<StreamEntryID, List<StreamEntry>> result = jedis.xautoclaim(
                 stream, group, consumer, claimIdleMs,
                 cursors.getOrDefault(stream, new StreamEntryID(0, 0)),
@@ -211,6 +262,11 @@ final class RedisTaskDispatcher {
     private boolean renew(Jedis jedis, String stream, StreamEntryID id) {
         return Long.valueOf(1).equals(jedis.eval(RENEW, List.of(stream),
                 List.of(group, consumer, id.toString())));
+    }
+
+    private boolean release(Jedis jedis, String stream, StreamEntryID id) {
+        return Long.valueOf(1).equals(jedis.eval(RELEASE, List.of(stream),
+                List.of(group, consumer, id.toString(), Long.toString(claimIdleMs))));
     }
 
     private void acknowledge(Jedis jedis, String stream, StreamEntryID id) {

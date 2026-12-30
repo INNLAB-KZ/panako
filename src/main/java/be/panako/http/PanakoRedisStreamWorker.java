@@ -28,6 +28,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -113,6 +115,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 	private final long blockMs;
 
 	private volatile boolean running = true;
+	private final CountDownLatch stopRequested = new CountDownLatch(1);
+	private volatile CountDownLatch stopped = new CountDownLatch(0);
 	private final RedisTaskDispatcher dispatcher;
 
 	private final MatchValidator validator = new MatchValidator();
@@ -316,8 +320,74 @@ public class PanakoRedisStreamWorker implements Runnable {
 		try { pool.close(); } catch (Exception ignored) {}
 	}
 
+	public void requestStop() {
+		running = false;
+		dispatcher.requestStop();
+		stopRequested.countDown();
+	}
+
+	public boolean awaitStopped(long timeoutMs) throws InterruptedException {
+		return stopped.await(timeoutMs, TimeUnit.MILLISECONDS);
+	}
+
+	public String releaseRunningTask() {
+		return dispatcher.releaseActive();
+	}
+
+	/** Give all workers one shared grace period, keeping busy workers' pools open for publication and ACK. */
+	static int shutdownAll(List<PanakoRedisStreamWorker> workers, long waitMs) {
+		waitMs = Math.max(0, waitMs);
+		System.out.println("Stopping " + workers.size() + " Redis worker(s), waiting up to " + waitMs + " ms");
+		for (PanakoRedisStreamWorker worker : workers) worker.requestStop();
+
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
+		List<PanakoRedisStreamWorker> stoppedWorkers = new ArrayList<>();
+		List<PanakoRedisStreamWorker> busyWorkers = new ArrayList<>();
+		boolean interrupted = false;
+		for (PanakoRedisStreamWorker worker : workers) {
+			long remainingMs = Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+			boolean done;
+			try {
+				done = worker.awaitStopped(remainingMs);
+			} catch (InterruptedException e) {
+				interrupted = true;
+				deadline = System.nanoTime();
+				done = worker.stopped.getCount() == 0;
+			}
+			if (done) stoppedWorkers.add(worker);
+			else busyWorkers.add(worker);
+		}
+		for (PanakoRedisStreamWorker worker : stoppedWorkers) worker.stop();
+
+		int released = 0;
+		for (PanakoRedisStreamWorker worker : busyWorkers) {
+			String status;
+			try {
+				String task = worker.releaseRunningTask();
+				if (task != null) released++;
+				status = task == null ? "no active task to release" : "released " + task;
+			} catch (Exception e) {
+				status = "release failed: " + e;
+			}
+			System.out.println("Redis worker " + worker.consumerName + " still running, " + status);
+		}
+		System.out.println("Redis shutdown: " + stoppedWorkers.size() + " worker(s) stopped, "
+				+ released + " task(s) released");
+		if (interrupted) Thread.currentThread().interrupt();
+		return busyWorkers.size();
+	}
+
 	@Override
 	public void run() {
+		stopped = new CountDownLatch(1);
+		try {
+			runWorker();
+		} finally {
+			stopped.countDown();
+		}
+	}
+
+	private void runWorker() {
 		LOG.info("Redis worker started (worker_mode=" + workerMode + ", group=" + groupId
 				+ ", consumer=" + consumerName + ") — listening on " + subscribedStreams);
 
@@ -350,7 +420,8 @@ public class PanakoRedisStreamWorker implements Runnable {
 				dispatcher.processNext(this::processEntry);
 			} catch (Exception e) {
 				LOG.log(Level.WARNING, "Redis read loop error — will retry after 5s (worker stays alive)", e);
-				try { Thread.sleep(5000); } catch (InterruptedException ie) {
+				// A shutdown request wakes the retry wait without interrupting a handler.
+				try { stopRequested.await(5, TimeUnit.SECONDS); } catch (InterruptedException ie) {
 					Thread.currentThread().interrupt();
 					break;
 				}

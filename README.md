@@ -193,6 +193,7 @@ Via environment variables (Docker), CLI arguments, or config file.
 | `PANAKO_CLICKHOUSE_URL` | `jdbc:ch://localhost:8123/default` | ClickHouse connection |
 | `KAFKA_ENABLED` | FALSE | Enable Kafka integration |
 | `KAFKA_BOOTSTRAP_SERVERS` | localhost:9092 | Kafka brokers |
+| `REDIS_SHUTDOWN_WAIT_MS` | 8000 | Shared time in milliseconds for Redis workers to finish current tasks on SIGTERM. Set to 0 for immediate release. |
 | `MONITOR_STEP_SIZE` | 30 | Monitor window size (seconds) |
 | `MONITOR_OVERLAP` | 10 | Monitor window overlap (seconds) |
 | `MATCH_MIN_SCORE` | 20 | Minimum score to accept a match |
@@ -214,11 +215,17 @@ If all are empty, the worker waits on each in turn for up to 250 ms at a time, w
 a total wait budget of `REDIS_BLOCK_MS` (default 5000 ms).
 Each worker owns at most one task at a time; reclaim does not create an extra processing
 thread. A heartbeat refreshes the active message's pending-entry idle time every
-`min(30 seconds, REDIS_CLAIM_IDLE_MS / 3)`. After a crash, heartbeats stop and another
-consumer can reclaim the message after the idle threshold. The Redis user needs
+`min(30 seconds, REDIS_CLAIM_IDLE_MS / 3)`. The Redis user needs
 permission for `EVAL`, `XPENDING`, `XCLAIM`, and `XAUTOCLAIM`, in addition to the existing
 stream commands. Connection pools allow at least three connections for processing,
 result publication, and heartbeat.
+
+On SIGTERM, Redis workers stop reading new messages and wait up to
+`REDIS_SHUTDOWN_WAIT_MS` (default 8000 ms) to publish results and acknowledge current
+messages. All workers in the JVM share this timeout. Once it expires, other consumers
+in the group can immediately reclaim unfinished messages. The container's stop timeout
+must exceed this wait (Docker defaults to 10 seconds). After a crash, heartbeats stop
+and messages remain pending until their idle time reaches `REDIS_CLAIM_IDLE_MS`.
 
 **Priority Stage 1 (opt-in).** With `PANAKO_PRIORITY_ENABLED=true` (default `false`), a
 `stage1` worker that handles monitor (`KAFKA_MODE` `ALL` or `MONITOR`) creates the group on

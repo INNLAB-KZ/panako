@@ -209,6 +209,143 @@ class RedisTaskDispatcherTest {
         return new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM, "other"), priority, 300, blockMs);
     }
 
+    private void whileHandlerBlocked(RedisTaskDispatcher dispatcher, StreamEntryID expected, Runnable action)
+            throws Exception {
+        CountDownLatch entered = new CountDownLatch(1), finish = new CountDownLatch(1);
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Future<Boolean> processed = caller.submit(() -> dispatcher.processNext((j, stream, entry) -> {
+                assertEquals(expected, entry.getID());
+                entered.countDown();
+                try { assertTrue(finish.await(10, TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { throw new RuntimeException(e); }
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            action.run();
+            finish.countDown();
+            assertTrue(processed.get(5, TimeUnit.SECONDS));
+        } finally {
+            finish.countDown();
+            caller.shutdownNow();
+        }
+    }
+
+    @Test
+    void stopBeforeReadLeavesMessageUndelivered() {
+        RedisTaskDispatcher dispatcher = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), 60_000, 2000);
+        try (Jedis j = pool.getResource()) {
+            StreamEntryID id = enqueue(j);
+            dispatcher.requestStop();
+            assertTimeout(Duration.ofSeconds(1), () ->
+                    assertFalse(dispatcher.processNext((redis, stream, entry) -> fail("Unexpected delivery"))));
+            assertEquals(0, j.xpending(STREAM, GROUP).getTotal());
+            RedisTaskDispatcher rival = new RedisTaskDispatcher(pool, GROUP, "rival", List.of(STREAM), 60_000, 100);
+            assertTrue(rival.processNext((redis, stream, entry) -> assertEquals(id, entry.getID())));
+        }
+    }
+
+    @Test
+    void stopEndsMultiStreamWaitAfterCurrentSlice() throws Exception {
+        RedisTaskDispatcher dispatcher = twoStreams(4000, null);
+        ScheduledExecutorService stopper = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Future<?> stop = stopper.schedule(dispatcher::requestStop, 300, TimeUnit.MILLISECONDS);
+            assertTimeout(Duration.ofSeconds(2), () ->
+                    assertFalse(dispatcher.processNext((j, stream, entry) -> fail("Unexpected delivery"))));
+            stop.get(1, TimeUnit.SECONDS);
+        } finally {
+            stopper.shutdownNow();
+        }
+    }
+
+    @Test
+    void stopLetsCurrentHandlerAcknowledgeButDoesNotReadNextEntry() throws Exception {
+        RedisTaskDispatcher dispatcher = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), 60_000, 100);
+        try (Jedis j = pool.getResource()) {
+            StreamEntryID first = enqueue(j), second = enqueue(j);
+            whileHandlerBlocked(dispatcher, first, dispatcher::requestStop);
+            assertEquals(0, j.xpending(STREAM, GROUP).getTotal());
+            assertFalse(dispatcher.processNext((redis, stream, entry) -> fail("Unexpected delivery")));
+            assertEquals(0, j.xpending(STREAM, GROUP).getTotal());
+            RedisTaskDispatcher rival = new RedisTaskDispatcher(pool, GROUP, "rival", List.of(STREAM), 60_000, 100);
+            assertTrue(rival.processNext((redis, stream, entry) -> assertEquals(second, entry.getID())));
+        }
+    }
+
+    @Test
+    void releasedTaskCanBeClaimedImmediatelyWhileHandlerIsStillRunning() throws Exception {
+        RedisTaskDispatcher dispatcher = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), 60_000, 100);
+        RedisTaskDispatcher rival = new RedisTaskDispatcher(pool, GROUP, "rival", List.of(STREAM), 60_000, 100);
+        try (Jedis j = pool.getResource()) {
+            StreamEntryID id = enqueue(j);
+            whileHandlerBlocked(dispatcher, id, () -> {
+                assertEquals(STREAM + ":" + id, dispatcher.releaseActive());
+                assertTimeout(Duration.ofSeconds(1), () ->
+                        assertTrue(rival.processNext((redis, stream, entry) -> assertEquals(id, entry.getID()))));
+            });
+            assertEquals(0, j.xpending(STREAM, GROUP).getTotal());
+        }
+    }
+
+    @Test
+    void heartbeatDoesNotRenewReleasedTask() throws Exception {
+        RedisTaskDispatcher dispatcher = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), 900, 100);
+        try (Jedis j = pool.getResource()) {
+            StreamEntryID id = enqueue(j);
+            whileHandlerBlocked(dispatcher, id, () -> {
+                assertEquals(STREAM + ":" + id, dispatcher.releaseActive());
+                assertDoesNotThrow(() -> Thread.sleep(1000));
+                long idleMs = j.xpending(STREAM, GROUP, new XPendingParams(id, id, 1)).get(0).getIdleTime();
+                assertTrue(idleMs >= 900, "Released entry idle for only " + idleMs + " ms");
+            });
+        }
+    }
+
+    @Test
+    void releaseWithoutActiveHandlerDoesNothing() {
+        RedisTaskDispatcher dispatcher = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), 60_000, 100);
+        assertNull(dispatcher.releaseActive());
+        try (Jedis j = pool.getResource()) { enqueue(j); }
+        assertTrue(dispatcher.processNext((j, stream, entry) -> { }));
+        assertNull(dispatcher.releaseActive());
+    }
+
+    @Test
+    void releasedTaskIsAcknowledgedIfNobodyReclaimsIt() throws Exception {
+        RedisTaskDispatcher dispatcher = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), 60_000, 100);
+        try (Jedis j = pool.getResource()) {
+            StreamEntryID id = enqueue(j);
+            whileHandlerBlocked(dispatcher, id, () -> assertEquals(STREAM + ":" + id, dispatcher.releaseActive()));
+            assertEquals(0, j.xpending(STREAM, GROUP).getTotal());
+            RedisTaskDispatcher rival = new RedisTaskDispatcher(pool, GROUP, "rival", List.of(STREAM), 60_000, 100);
+            assertFalse(rival.processNext((redis, stream, entry) -> fail("Already acknowledged")));
+        }
+    }
+
+    @Test
+    void entryReadAfterStopIsReleasedWithoutStartingHandler() throws Exception {
+        RedisTaskDispatcher dispatcher = new RedisTaskDispatcher(pool, GROUP, "live", List.of(STREAM), 60_000, 3000);
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try (Jedis j = pool.getResource()) {
+            Future<Boolean> processed = caller.submit(() ->
+                    dispatcher.processNext((redis, stream, entry) -> fail("Unexpected delivery")));
+            // Wait until Redis has actually blocked XREADGROUP before asking the dispatcher to stop.
+            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+                while (!j.info("clients").contains("blocked_clients:1")) Thread.sleep(10);
+            });
+            dispatcher.requestStop();
+            StreamEntryID id = enqueue(j);
+            assertFalse(processed.get(2, TimeUnit.SECONDS));
+            assertEquals(1, j.xpending(STREAM, GROUP).getTotal());
+            RedisTaskDispatcher rival = new RedisTaskDispatcher(pool, GROUP, "rival", List.of(STREAM), 60_000, 100);
+            assertTimeout(Duration.ofSeconds(1), () ->
+                    assertTrue(rival.processNext((redis, stream, entry) -> assertEquals(id, entry.getID()))));
+            assertEquals(0, j.xpending(STREAM, GROUP).getTotal());
+        } finally {
+            caller.shutdownNow();
+        }
+    }
+
     @Test
     void emptyStreamDoesNotDelayBusyStream() {
         RedisTaskDispatcher dispatcher = twoStreams(2000, null);
